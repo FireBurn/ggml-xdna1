@@ -72,6 +72,7 @@ int main(int argc, char** argv) {
     uint64_t seq = 0;
     if (!drv.submit_gemm_async(0, *bo_a, *bo_b, *bo_c, &seq)) return 1;
     if (!drv.wait_gemm_seq(seq, 60000)) return 1;
+    if (!drv.command_completed(0)) { fprintf(stderr, "NPU command aborted -- results are not valid\n"); return 1; }
     bo_c->sync_from_device();
     unpack_c((const int32_t*)bo_c->host_ptr, got.data(), s);
 

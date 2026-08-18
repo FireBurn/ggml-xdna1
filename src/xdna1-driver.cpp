@@ -3,6 +3,7 @@
 #include <iostream>
 #include <fstream>
 #include <cstring>
+#include <cstdlib>
 #include <chrono>
 #include <fcntl.h>
 #include <unistd.h>
@@ -247,6 +248,7 @@ bool Xdna1Driver::init(const std::string& dev_node, int num_cols) {
     amdxdna_drm_create_hwctx ctx = {};
     ctx.qos_p = reinterpret_cast<uintptr_t>(&qos);
     ctx.num_tiles = 4 * num_cols;
+    ctx.max_opc = getenv("XDNA1_MAX_OPC") ? atoi(getenv("XDNA1_MAX_OPC")) : 0;
     if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_CREATE_HWCTX, &ctx) != 0) {
         std::cerr << "[ggml-xdna] CREATE_HWCTX failed: " << strerror(errno) << std::endl;
         close();
@@ -543,6 +545,19 @@ bool Xdna1Driver::wait_gemm_seq(uint64_t seq, uint32_t timeout_ms) {
     return true;
 }
 
+bool Xdna1Driver::command_completed(int buf_idx) const {
+    // NOLINTNEXTLINE: sync is a cache operation, not a logical mutation
+    if (buf_idx < 0 || buf_idx >= 4 || !m_exec_bo[buf_idx]) return false;
+    m_exec_bo[buf_idx]->sync_from_device();
+    const uint32_t state = *reinterpret_cast<const uint32_t*>(m_exec_bo[buf_idx]->host_ptr) & 0xF;
+    if (state != ERT_CMD_STATE_COMPLETED) {
+        std::cerr << "[ggml-xdna1] command did not complete: ERT state " << state
+                  << " (firmware aborted or timed out)" << std::endl;
+        return false;
+    }
+    return true;
+}
+
 bool Xdna1Driver::execute_gemm(
     const uint8_t* inst_template,
     size_t inst_size,
@@ -558,7 +573,8 @@ bool Xdna1Driver::execute_gemm(
     }
     uint64_t seq = 0;
     if (!submit_gemm_async(0, bo_a, bo_b, bo_c, &seq)) return false;
-    return wait_gemm_seq(seq, timeout_ms);
+    if (!wait_gemm_seq(seq, timeout_ms)) return false;
+    return command_completed(0);
 }
 
 bool Xdna1Driver::submit_gemm_batch(

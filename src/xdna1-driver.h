@@ -76,6 +76,12 @@ public:
 
     bool wait_gemm_seq(uint64_t seq, uint32_t timeout_ms = 5000);
 
+    // The timeline fence signals even when the firmware aborted the command
+    // (e.g. a hung multi-column stream recovered by TDR), so a successful
+    // wait_gemm_seq() alone does not mean the work ran. Check the ERT command
+    // state as well.
+    bool command_completed(int buf_idx) const;
+
     bool submit_gemm_batch(
         const std::vector<uint32_t>& cmd_handles,
         const std::vector<uint32_t>& arg_handles,

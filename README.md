@@ -154,6 +154,22 @@ $ tilechk kernels/gemm_2304x2304x64_c4 4 4
   . = correct   x = wrong   P = never written (still poison)
 ```
 
+**A multi-core dispatch hangs the NPU.** The command never completes, the
+mailbox drops to a bad state and the driver's timeout-detection resets the
+device about two seconds later:
+
+```
+amdxdna: xdna_mailbox.112: Unexpected ret -22, disable irq
+amdxdna: xdna_mailbox.112: Channel in bad state, work aborted
+amdxdna: [drm] *ERROR* aie2_tdr_detect: TDR timeout detected
+```
+
+Workers 0 and 2 finish their DMAs before the hang; 1 and 3 never start. The
+firmware nevertheless reports ERT state `COMPLETED` and the timeline fence
+signals normally, so neither `wait_gemm_seq()` nor `command_completed()`
+detects it -- only comparing against a CPU reference does. Treat a passing
+fence as "the command was consumed", never as "the work ran".
+
 The behaviour is deterministic and unaffected by repeated dispatches, so it is
 not a fence or timing problem. What is established so far:
 
