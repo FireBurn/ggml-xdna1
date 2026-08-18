@@ -31,10 +31,11 @@ static std::vector<uint8_t> slurp(const std::string& p) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 5) { fprintf(stderr, "usage: %s <kernel-dir> <M> <K> <N> [iters]\n", argv[0]); return 2; }
+    if (argc < 5) { fprintf(stderr, "usage: %s <kernel-dir> <M> <K> <N> [iters] [cols]\n", argv[0]); return 2; }
     const std::string dir = argv[1];
     GemmShape s{ atoi(argv[2]), atoi(argv[3]), atoi(argv[4]) };
     const int iters = argc > 5 ? atoi(argv[5]) : 100;
+    const int cols  = argc > 6 ? atoi(argv[6]) : 1;
     if (!s.valid()) { fprintf(stderr, "M, K and N must be positive multiples of %d\n", XDNA1_TILE); return 2; }
 
     std::vector<int8_t>  A((size_t)s.M * s.K), B((size_t)s.K * s.N);
@@ -52,7 +53,7 @@ int main(int argc, char** argv) {
         }
 
     Xdna1Driver drv;
-    if (!drv.init("/dev/accel/accel0")) return 1;
+    if (!drv.init("/dev/accel/accel0", cols)) return 1;
     auto pdi  = slurp(dir + "/main.pdi");
     auto ins  = slurp(dir + "/insts.bin");
     if (!drv.load_pdi(pdi.data(), pdi.size())) return 1;
@@ -81,8 +82,8 @@ int main(int argc, char** argv) {
                                 i / s.N, i % s.N, got[i], ref[i]);
             ++bad;
         }
-    printf("%s  M=%d K=%d N=%d  %ld/%zu mismatches\n",
-           bad ? "FAIL" : "PASS", s.M, s.K, s.N, bad, ref.size());
+    printf("%s  M=%d K=%d N=%d  cols=%d  %ld/%zu mismatches\n",
+           bad ? "FAIL" : "PASS", s.M, s.K, s.N, cols, bad, ref.size());
     if (bad) return 1;
 
     auto t0 = std::chrono::high_resolution_clock::now();

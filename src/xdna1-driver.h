@@ -34,7 +34,9 @@ public:
     Xdna1Driver();
     ~Xdna1Driver();
 
-    bool init(const std::string& dev_node = "/dev/accel/accel0");
+    // num_cols must match the column count the kernel was generated for
+    // (gen_gemm.py --cores): the hardware context reserves 4 tiles per column.
+    bool init(const std::string& dev_node = "/dev/accel/accel0", int num_cols = 1);
     void close();
 
     bool load_pdi(const uint8_t* pdi_data, size_t pdi_size);

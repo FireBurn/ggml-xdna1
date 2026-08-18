@@ -27,20 +27,25 @@ import numpy as np
 
 import aie.iron as iron
 from aie.iron import ObjectFifo, Program, Runtime, Worker
+from aie.iron.device.tile import Tile
 from aie.iron.controlflow import range_
 from aie.iron.kernels import mm
+from aie.helpers.taplib import TensorAccessPattern
 import aie.iron.device as dev
 from aie.utils.compile import compile_mlir_module
 
 T = 64  # core tile edge (M, K and N)
 
 
-def build(M, K, N, outdir, verbose=True):
+def build(M, K, N, outdir, cores=1, col_stride=1, verbose=True):
     assert M % T == 0 and K % T == 0 and N % T == 0, f"M,K,N must be multiples of {T}"
     out = Path(outdir).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    device = dev.from_name("npu1")
+    # NPU1 (Phoenix/Hawk Point) has 4 columns. Each column's shim tile carries
+    # its own DMA channels, so placing one worker per column gives each worker
+    # a private A/B in + C out path and avoids contending for shim channels.
+    device = dev.from_name("npu1", n_cols=min(4, cores * col_stride))
     iron.set_current_device(device)
 
     matmul = mm(T, T, T, input_dtype=np.int8, output_dtype=np.int32, vectorized=True)
@@ -49,21 +54,24 @@ def build(M, K, N, outdir, verbose=True):
 
     n_mt, n_kt, n_nt = M // T, K // T, N // T
     out_tiles = n_mt * n_nt
+    assert n_mt % cores == 0, f"M/{T}={n_mt} must divide evenly across {cores} cores"
+    tiles_per_core = out_tiles // cores
 
     if verbose:
         print(f"[gen] problem M={M} K={K} N={N}  core tile {T}x{T}x{T}  mac_dims r={r} s={s} t={t}")
-        print(f"[gen] output tiles={out_tiles}  k-accum depth={n_kt}  total MACs={M*K*N/1e6:.2f}M")
+        print(f"[gen] cores={cores}  output tiles={out_tiles} ({tiles_per_core}/core)  "
+              f"k-accum depth={n_kt}  total MACs={M*K*N/1e6:.2f}M")
 
     tile_a = np.ndarray[(T * T,), np.dtype[np.int8]]
     tile_b = np.ndarray[(T * T,), np.dtype[np.int8]]
     tile_c = np.ndarray[(T * T,), np.dtype[np.int32]]
 
-    of_a = ObjectFifo(tile_a, depth=2, name="in_a")
-    of_b = ObjectFifo(tile_b, depth=2, name="in_b")
-    of_c = ObjectFifo(tile_c, depth=2, name="out_c")
+    fifos = [(ObjectFifo(tile_a, depth=2, name=f"in_a{c}"),
+              ObjectFifo(tile_b, depth=2, name=f"in_b{c}"),
+              ObjectFifo(tile_c, depth=2, name=f"out_c{c}")) for c in range(cores)]
 
     def core_body(a_in, b_in, c_out, mm_fn, zero_fn):
-        for _ in range_(out_tiles):
+        for _ in range_(tiles_per_core):
             elem_c = c_out.acquire(1)
             zero_fn(elem_c)
             for _ in range_(n_kt):
@@ -74,22 +82,40 @@ def build(M, K, N, outdir, verbose=True):
                 b_in.release(1)
             c_out.release(1)
 
-    worker = Worker(core_body, fn_args=[of_a.cons(), of_b.cons(), of_c.prod(), matmul, zero])
+    # Pin one worker per column. Left to place workers itself the compiler packs
+    # two per column, which needs both shim DMA channel pairs in that column --
+    # and only channel 0 of each column actually runs, so the channel-1 workers
+    # silently produce nothing. One worker per column keeps every stream on
+    # channel 0.
+    workers = [Worker(core_body, fn_args=[fa.cons(), fb.cons(), fc.prod(), matmul, zero],
+                      tile=Tile(col * col_stride, 2))
+               for col, (fa, fb, fc) in enumerate(fifos)]
 
     # Host-side streams, already in tile order:
     #   A: (mt, nt, kt) -> A_tile[mt][kt]      (A repeated n_nt times)
     #   B: (mt, nt, kt) -> B_tile[kt][nt]      (B repeated n_mt times)
     #   C: (mt, nt)     -> C_tile[mt][nt]
-    a_stream = np.ndarray[(out_tiles * n_kt * T * T,), np.dtype[np.int8]]
-    b_stream = np.ndarray[(out_tiles * n_kt * T * T,), np.dtype[np.int8]]
-    c_stream = np.ndarray[(out_tiles * T * T,), np.dtype[np.int32]]
+    ab_len = out_tiles * n_kt * T * T
+    c_len = out_tiles * T * T
+    a_stream = np.ndarray[(ab_len,), np.dtype[np.int8]]
+    b_stream = np.ndarray[(ab_len,), np.dtype[np.int8]]
+    c_stream = np.ndarray[(c_len,), np.dtype[np.int32]]
+
+    # Output tiles are split contiguously across cores, and the stream order is
+    # (mt, nt, kt), so each core's share of A, B and C is a contiguous slice.
+    def slice_tap(total, chunk, idx):
+        return TensorAccessPattern(tensor_dims=[total], offset=idx * chunk,
+                                   sizes=[1, 1, 1, chunk], strides=[0, 0, 0, 1])
+
+    ab_chunk, c_chunk = ab_len // cores, c_len // cores
 
     rt = Runtime()
     with rt.sequence(a_stream, b_stream, c_stream) as (a_arg, b_arg, c_arg):
-        rt.start(worker)
-        rt.fill(of_a.prod(), a_arg)
-        rt.fill(of_b.prod(), b_arg)
-        rt.drain(of_c.cons(), c_arg, wait=True)
+        rt.start(*workers)
+        for i, (fa, fb, fc) in enumerate(fifos):
+            rt.fill(fa.prod(), a_arg, tap=slice_tap(ab_len, ab_chunk, i))
+            rt.fill(fb.prod(), b_arg, tap=slice_tap(ab_len, ab_chunk, i))
+            rt.drain(fc.cons(), c_arg, tap=slice_tap(c_len, c_chunk, i), wait=True)
 
     mlir_mod = Program(device, rt).resolve_program()
     (out / "matmul.mlir").write_text(str(mlir_mod))
@@ -115,5 +141,7 @@ if __name__ == "__main__":
     p.add_argument("-K", type=int, default=64)
     p.add_argument("-N", type=int, default=64)
     p.add_argument("-o", "--outdir", default="./build_gemm")
+    p.add_argument("-c", "--cores", type=int, default=1, help="worker count (1 per column, max 4)")
+    p.add_argument("--col-stride", type=int, default=1, help="physical column spacing between workers")
     a = p.parse_args()
-    build(a.M, a.K, a.N, a.outdir)
+    build(a.M, a.K, a.N, a.outdir, cores=a.cores, col_stride=a.col_stride)

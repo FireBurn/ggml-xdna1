@@ -141,3 +141,42 @@ were withdrawn; the tables above replace them.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Known issue: multi-core kernels
+
+`gen_gemm.py --cores N` compiles and runs, but only some workers produce
+output. With `--cores 4` (one worker pinned per column) workers 0 and 2 write
+correct results and workers 1 and 3 never write at all:
+
+```
+$ tilechk kernels/gemm_2304x2304x64_c4 4 4
+.........|w0 PPPPPPPPP|w1 .........|w2 PPPPPPPPP|w3
+  . = correct   x = wrong   P = never written (still poison)
+```
+
+The behaviour is deterministic and unaffected by repeated dispatches, so it is
+not a fence or timing problem. What is established so far:
+
+* The instruction stream is complete and well-formed: 12 `DDR_PATCH` ops for
+  4 workers, and the driver patches all 12 to distinct per-column BD registers
+  (columns 0/1/2/3 at `0x1d004`, `0x201d004`, `0x401d004`, `0x601d004`).
+* Each worker's section is terminated by a `SYNC` op that blocks on a DMA
+  completion token for its own column.
+* It is not a fixed set of physical columns: column 2 works with `--cores 4`
+  but not with `--cores 2 --col-stride 2`.
+
+The likely cause is that the minimal `ERT_START_NPU` command this driver builds
+does not carry the per-column completion-token accounting that XRT's does, so
+the firmware stops consuming the stream at a `SYNC` it cannot satisfy. Until
+that is implemented, use single-core kernels.
+
+**Do not raise the hardware-context tile count above 16.** Requesting 24 or 32
+makes `CREATE_HWCTX` fail with `EINVAL` and leaves the NPU firmware unable to
+allocate any further context (`aie2_alloc_resource: Allocate AIE resource
+failed`), including for previously working single-core kernels. Recovery needs
+a driver rebind:
+
+```bash
+sudo sh -c 'echo 0000:c6:00.1 > /sys/bus/pci/drivers/amdxdna/unbind'
+sudo sh -c 'echo 0000:c6:00.1 > /sys/bus/pci/drivers/amdxdna/bind'
+```

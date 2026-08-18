@@ -191,7 +191,7 @@ Xdna1Driver::~Xdna1Driver() {
     close();
 }
 
-bool Xdna1Driver::init(const std::string& dev_node) {
+bool Xdna1Driver::init(const std::string& dev_node, int num_cols) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_initialized) return true;
 
@@ -246,7 +246,7 @@ bool Xdna1Driver::init(const std::string& dev_node) {
 
     amdxdna_drm_create_hwctx ctx = {};
     ctx.qos_p = reinterpret_cast<uintptr_t>(&qos);
-    ctx.num_tiles = 4;
+    ctx.num_tiles = 4 * num_cols;
     if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_CREATE_HWCTX, &ctx) != 0) {
         std::cerr << "[ggml-xdna] CREATE_HWCTX failed: " << strerror(errno) << std::endl;
         close();
