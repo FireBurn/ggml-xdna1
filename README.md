@@ -175,8 +175,8 @@ hardware has, which is what made earlier attempts crash in resource allocation.
 
 ## What has been tried and rejected
 
-Three attempts to close the gap, all implemented, all verified correct, all
-**slower**. Details and numbers in [docs/optimisations-tried.md](docs/optimisations-tried.md):
+Five attempts to close the gap, all implemented, all verified correct, none
+faster. Details and numbers in [docs/optimisations-tried.md](docs/optimisations-tried.md):
 
 1. **Stage B in the MemTile** (`repeat_count` via `forward()`) -- 25% slower
    while moving 6x less B data.
@@ -184,11 +184,17 @@ Three attempts to close the gap, all implemented, all verified correct, all
    more than staging saves.
 3. **Reuse each A tile across N-tiles** (wide accumulator) -- 21% slower while
    reading half the weights.
+4. **Deeper ObjectFifo buffering** (depth 2/3/4/6) -- flat, all within noise.
+5. **Spinning shard pool** instead of a condition variable -- 6% slower;
+   spinning threads take cores llama.cpp needs for the rest of the graph.
 
-Together they identify the real limit: **the kernel is bound by pipeline depth,
-not DMA volume.** All three traded double-buffering for fewer bytes and all
-three lost, and deleting the host B replication outright is worth only 10%. The
-productive direction is more overlap, not less traffic.
+Reducing bytes has been measured three times and never paid; increasing overlap
+has been measured twice and never paid. **There is a 2.8x that none of it
+explains**: the fitted cost model predicts 274 ms of NPU time per 128-token
+prefill and the measurement is ~764 ms, with submit+wait alone 1.8x the
+prediction for the same work. Explaining why a dispatch issued from the backend
+is slower than the identical dispatch issued from `test-gemm` is the next
+useful question; more dataflow work before that is guesswork.
 
 Two host-side things that *did* work, for contrast:
 

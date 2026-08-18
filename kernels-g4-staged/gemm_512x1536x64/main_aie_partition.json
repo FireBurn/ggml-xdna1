@@ -1,0 +1,36 @@
+{
+  "aie_partition": {
+    "PDIs": [
+      {
+        "cdo_groups": [
+          {
+            "dpu_kernel_ids": [
+              "0x901"
+            ],
+            "name": "DPU",
+            "pdi_id": "0x01",
+            "pre_cdo_groups": [
+              "0xC1"
+            ],
+            "type": "PRIMARY"
+          }
+        ],
+        "file_name": "/home/fireburn/ggml-xdna1/kernels-mt/gemm_512x1536x64/main.pdi",
+        "uuid": "db226004-8893-41b4-95dd-dbc243c897dd"
+      }
+    ],
+    "inference_fingerprint": "23423",
+    "name": "QoS",
+    "operations_per_cycle": "2048",
+    "partition": {
+      "column_width": 1,
+      "start_columns": [
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    "pre_post_fingerprint": "12345"
+  }
+}

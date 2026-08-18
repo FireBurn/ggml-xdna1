@@ -46,6 +46,30 @@ double-buffering costs more than the DMA saves. (`NT=2` with two separate
 64x64 accumulators does not fit at all: `'aie.tile' op allocated buffers
 exceeded available memory`.)
 
+## 4. Deeper ObjectFifo buffering
+
+If the kernel were pipeline-bound, more buffers should help. On 384x2048x64:
+
+| A/B fifo depth | time |
+| --: | --: |
+| 2 (shipped) | 379.8 us |
+| 3 | 378.6 us |
+| 4 | 386.6 us |
+| 6 | 375.1 us |
+
+All within noise. Depth 6 does not fit alongside a double-buffered C
+accumulator (24K + 24K + 32K against 64K of core memory), so this is the whole
+usable range.
+
+## 5. Spin instead of blocking in the shard pool
+
+`pool.run()` is called once per (matmul, N-block) -- 630 times for a 128-token
+prefill -- and a condition-variable handoff costs sleep/wake latency each time.
+Replacing it with an atomic epoch that workers spin on made things **worse**:
+111.9 t/s against 119.0. Three threads spinning burn cores that llama.cpp's own
+eight threads need for the rest of the graph, and the NPU work is not what they
+were waiting on.
+
 ## What this means
 
 The kernel is bound by **pipeline depth, not DMA volume**. All three attempts
@@ -53,7 +77,19 @@ traded double-buffering for fewer bytes and all three lost. A fourth data point
 agrees: deleting the host-side B replication entirely -- moving strictly less
 data, changing nothing else -- is worth only 10% (115.6 -> 126.7 t/s).
 
-So the productive direction is more overlap, not less traffic: deeper
-buffering, more concurrent work in flight, or overlapping host preparation with
-NPU execution. Reducing bytes has now been measured three times and has not
-paid once.
+Reducing bytes has been measured three times and has not paid once. But
+"more overlap" does not pay either: deeper buffering is flat, and spinning to
+cut handoff latency is a regression.
+
+There is a further 2.8x that none of this explains. The cost model fitted from
+kernel microbenchmarks -- 85.3 us overhead, 19.1 GB/s, 242 GMAC/s per tile --
+predicts 274 ms of NPU time for a 128-token Gemma-4 prefill across four
+contexts. Measured is ~764 ms. Instrumenting the dispatch loop accounts for
+submit+wait (~485 ms), weight upload (~107 ms), C readback (~16 ms) and
+pipeline setup (~2 ms), leaving ~200 ms unattributed, and the submit+wait
+itself is already 1.8x what the model predicts for the same work.
+
+So the next thing to understand is not a dataflow change: it is why a dispatch
+issued from the full backend is materially slower than the same dispatch issued
+from `test-gemm`. Until that is explained, further dataflow work is guesswork
+-- as the five attempts above demonstrate.
