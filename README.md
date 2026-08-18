@@ -96,9 +96,9 @@ Measured on Ryzen 9 8945HS, `llama-bench -p 128 -n 0 -t 8 -r 2`:
 | backend | pp128 |
 | :-- | --: |
 | CPU | 225.62 t/s |
-| XDNA1 (4 contexts) | 83.22 t/s |
+| XDNA1 (4 contexts) | 111.68 t/s |
 
-**The NPU is currently 0.37x the CPU on prefill**, with every one of the
+**The NPU is currently 0.50x the CPU on prefill**, with every one of the
 model's twelve GEMM shapes offloaded. It is correct, not fast.
 Set `XDNA1_PROFILE=1` to see where the time goes; per 128-token prefill it is
 roughly 532 ms NPU dispatch against 422 ms of host quantisation, packing and
@@ -113,6 +113,34 @@ use. The NPU averages ~150 GMAC/s across the six Gemma-4 shapes:
 | 6144 x 1536 | 3601.1 | 167.7 |
 | 1536 x 2048 | 1246.7 | 161.5 |
 | 1536 x 6144 | 3553.5 | 170.0 |
+
+Where the time goes per 128-token prefill (`XDNA1_PROFILE=1`), after
+vectorising the quantisers:
+
+| phase | ms |
+| :-- | --: |
+| NPU dispatch | 545 |
+| B replication (host memcpy) | 247 |
+| weight upload | 134 |
+| output scaling | 99 |
+| activation quantisation | 17 |
+
+against 567 ms for the whole thing on the CPU. Two notes on that table:
+
+* Activation quantisation was 440 ms before hand-vectorising it. `std::lround`
+  plus a clamp does not auto-vectorise, and this runs over ~90 M elements per
+  prefill; AVX-512 took it to 17 ms.
+* **B replication is the next target, and it is a kernel problem.** The core
+  wants a B tile on every (mt, nt, kt) step, so the host writes M*K bytes of B
+  when only K*64 are distinct. That costs both the 247 ms memcpy and half the
+  NPU's DMA.
+
+IRON can fix it: `ObjectFifo(..., repeat_count=n)` replays a descriptor from
+the MemTile without re-reading DDR, reached via `handle.forward()` since
+`repeat_count` is rejected on shim tiles. It compiles only when
+`M/64 + K/64 < 48` -- the MemTile DMA allows at most 48 BD blocks -- which
+covers the attention shapes but excludes the FFN ones that dominate, so it is
+not yet worth the API change of making B's size kernel-dependent.
 
 Closing the gap needs both halves to come down; neither alone is enough:
 

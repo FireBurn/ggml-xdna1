@@ -32,6 +32,7 @@
 #include <condition_variable>
 #include <functional>
 #include <thread>
+#include <immintrin.h>
 
 using namespace ggml_xdna1;
 
@@ -221,6 +222,44 @@ void dequant_rows(const ggml_tensor* t, float* dst, int64_t M, int64_t K) {
     }
 }
 
+// Row absolute maximum, and quantise a row to INT8 with one scale.
+// std::lround plus the clamp does not auto-vectorise, and this runs over tens
+// of millions of elements per prefill, so it is worth doing by hand.
+float row_absmax(const float* x, int64_t n) {
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_setzero_ps();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16)
+        acc = _mm512_max_ps(acc, _mm512_abs_ps(_mm512_loadu_ps(x + i)));
+    float mx = _mm512_reduce_max_ps(acc);
+    for (; i < n; ++i) mx = std::max(mx, std::fabs(x[i]));
+    return mx;
+#else
+    float mx = 0.0f;
+    for (int64_t i = 0; i < n; ++i) mx = std::max(mx, std::fabs(x[i]));
+    return mx;
+#endif
+}
+
+void quantize_row(const float* x, int8_t* q, int64_t n, float inv) {
+#if defined(__AVX512F__)
+    const __m512 vinv = _mm512_set1_ps(inv);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512  v  = _mm512_mul_ps(_mm512_loadu_ps(x + i), vinv);
+        __m512i vi = _mm512_cvtps_epi32(v);          // round-to-nearest-even
+        vi = _mm512_max_epi32(_mm512_min_epi32(vi, _mm512_set1_epi32(127)),
+                              _mm512_set1_epi32(-127));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q + i), _mm512_cvtepi32_epi8(vi));
+    }
+    for (; i < n; ++i)
+        q[i] = (int8_t)std::lround(std::max(-127.0f, std::min(127.0f, x[i] * inv)));
+#else
+    for (int64_t i = 0; i < n; ++i)
+        q[i] = (int8_t)std::lround(std::max(-127.0f, std::min(127.0f, x[i] * inv)));
+#endif
+}
+
 } // namespace
 
 // ---------------------------------------------------------------- buffer type
@@ -310,14 +349,10 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
         std::vector<int8_t> rows((size_t)M * K);
         for (int64_t m = 0; m < M; ++m) {
             const float* r = ctx->f32.data() + m * K;
-            float mx = 0.0f;
-            for (int64_t k = 0; k < K; ++k) mx = std::max(mx, std::fabs(r[k]));
+            const float mx = row_absmax(r, K);
             const float s = mx / 127.0f;
             w.scale[m] = s;
-            const float inv = s > 0.0f ? 1.0f / s : 0.0f;
-            int8_t* q = rows.data() + m * K;
-            for (int64_t k = 0; k < K; ++k)
-                q[k] = (int8_t)std::lround(std::max(-127.0f, std::min(127.0f, r[k] * inv)));
+            quantize_row(r, rows.data() + m * K, K, s > 0.0f ? 1.0f / s : 0.0f);
         }
         // Stream order is M-tile major, so each shard's rows are a contiguous
         // slice of the packed buffer and no reshuffling is needed to split.
@@ -351,14 +386,10 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
                 in = tmp;
             }
 
-            float mx = 0.0f;
-            for (int64_t k = 0; k < K; ++k) mx = std::max(mx, std::fabs(in[k]));
+            const float mx = row_absmax(in, K);
             const float s = mx / 127.0f;
             ctx->bscale[n] = s;
-            const float inv = s > 0.0f ? 1.0f / s : 0.0f;
-            int8_t* q = ctx->q8.data() + n * K;
-            for (int64_t k = 0; k < K; ++k)
-                q[k] = (int8_t)std::lround(std::max(-127.0f, std::min(127.0f, in[k] * inv)));
+            quantize_row(in, ctx->q8.data() + n * K, K, s > 0.0f ? 1.0f / s : 0.0f);
         }
     }
 
@@ -384,6 +415,9 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
         ctx->pool.run(nsh, [&](int sh) {
             Shard& S = *ctx->shards[sh];
             {
+                // shard 0 runs on the calling thread and all shards do equal
+                // work in parallel, so timing shard 0 gives the phase's wall time
+                Stopwatch* swb = (sh == 0) ? new Stopwatch(&g_t_bpk) : nullptr;
                 // Build one B copy, then replicate it per M-tile: with a single
                 // N-tile every repeat is byte-identical.
                 S.bblock.assign(kspan, 0);
@@ -399,6 +433,7 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
                 for (int mt = 0; mt < part.mt(); ++mt)
                     std::memcpy(bdst + (size_t)mt * kspan, S.bblock.data(), kspan);
                 S.bo_b->sync_to_device(part.b_elems());
+                delete swb;
             }
 
             if (!S.drv.setup_gemm_pipeline(0, kern->insts.data(), kern->insts.size(),
@@ -442,7 +477,7 @@ static void xdna1_free(ggml_backend_t backend) {
     if (xdna1_profile()) {
         const double tot = g_t_wq + g_t_aq + g_t_acp + g_t_bpk + g_t_npu + g_t_out;
         XDNA1_LOG("profile wall (ms): weight-quant %.0f  act-quant %.0f  A-upload %.0f  "
-                  "(unused %.0f)  dispatch[B-pack+NPU] %.0f  output %.0f  | total %.0f",
+                  "B-pack %.0f  dispatch(total) %.0f  output %.0f  | total %.0f",
                   g_t_wq, g_t_aq, g_t_acp, g_t_bpk, g_t_npu, g_t_out, tot);
     }
     delete static_cast<xdna1_context*>(backend->context);
