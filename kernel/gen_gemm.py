@@ -22,6 +22,7 @@ build_128 / build_576 / build_k128 attempts crash in resource allocation.
 """
 
 import argparse
+import os
 from pathlib import Path
 import numpy as np
 
@@ -66,9 +67,41 @@ def build(M, K, N, outdir, cores=1, col_stride=1, verbose=True):
     tile_b = np.ndarray[(T * T,), np.dtype[np.int8]]
     tile_c = np.ndarray[(T * T,), np.dtype[np.int32]]
 
-    fifos = [(ObjectFifo(tile_a, depth=2, name=f"in_a{c}"),
-              ObjectFifo(tile_b, depth=2, name=f"in_b{c}"),
-              ObjectFifo(tile_c, depth=2, name=f"out_c{c}")) for c in range(cores)]
+    # With one N-tile the core wants the same B tiles again for every M-tile.
+    # Staging B in the MemTile and replaying it with repeat_count means DDR is
+    # read once rather than M/64 times -- the difference between streaming M*K
+    # bytes of B and streaming K*64. repeat_count is illegal on a shim tile,
+    # hence forward() onto a MemTile. The MemTile DMA allows at most 48 BD
+    # IDs, and the cost is in the kernel's M: repeat_count = M/64 exhausts the
+    # 24 BD IDs per channel at M/64 = 12. K is effectively unconstrained (K =
+    # 12288 stages fine) because the column is staged as one large object
+    # rather than K/64 small ones. The host chunks M to stay under the limit.
+    # The staged K column also has to fit MemTile memory (512 KB): depth 2
+    # reaches K = 4096, depth 1 reaches K = 6144 at the cost of double
+    # buffering. Beyond that, fall back to replicating B.
+    MEMTILE = 448 * 1024
+    col_bytes = n_kt * T * T
+    b_depth = 2 if 2 * col_bytes <= MEMTILE else (1 if col_bytes <= MEMTILE else 0)
+    # OFF by default: measured 25% *slower* (474 us vs 379 us on 384x2048x64)
+    # despite moving 6x less B data. The MemTile replay costs more latency than
+    # the saved DDR traffic is worth. Kept behind a flag because that trade may
+    # change with a deeper MemTile buffer or a different core loop.
+    b_repeat = (os.environ.get("XDNA1_STAGE_B") == "1"
+                and n_nt == 1 and tiles_per_core <= 11 and b_depth > 0)
+
+    fifos = []
+    for c in range(cores):
+        fa = ObjectFifo(tile_a, depth=2, name=f"in_a{c}")
+        fc = ObjectFifo(tile_c, depth=2, name=f"out_c{c}")
+        if b_repeat:
+            col_b = np.ndarray[(n_kt * T * T,), np.dtype[np.int8]]
+            fb3 = ObjectFifo(col_b, depth=b_depth, name=f"in_b{c}")
+            fb = fb3.cons().forward(obj_type=tile_b, depth=2, name=f"in_b{c}_l1",
+                                    repeat_count=tiles_per_core)
+        else:
+            fb3 = ObjectFifo(tile_b, depth=2, name=f"in_b{c}")
+            fb = fb3
+        fifos.append((fa, fb, fc, fb3))
 
     def core_body(a_in, b_in, c_out, mm_fn, zero_fn):
         for _ in range_(tiles_per_core):
@@ -89,7 +122,7 @@ def build(M, K, N, outdir, cores=1, col_stride=1, verbose=True):
     # channel 0.
     workers = [Worker(core_body, fn_args=[fa.cons(), fb.cons(), fc.prod(), matmul, zero],
                       tile=Tile(col * col_stride, 2))
-               for col, (fa, fb, fc) in enumerate(fifos)]
+               for col, (fa, fb, fc, _f3) in enumerate(fifos)]
 
     # Host-side streams, already in tile order:
     #   A: (mt, nt, kt) -> A_tile[mt][kt]      (A repeated n_nt times)
@@ -97,8 +130,9 @@ def build(M, K, N, outdir, cores=1, col_stride=1, verbose=True):
     #   C: (mt, nt)     -> C_tile[mt][nt]
     ab_len = out_tiles * n_kt * T * T
     c_len = out_tiles * T * T
+    b_len = (cores * n_kt * T * T) if b_repeat else ab_len
     a_stream = np.ndarray[(ab_len,), np.dtype[np.int8]]
-    b_stream = np.ndarray[(ab_len,), np.dtype[np.int8]]
+    b_stream = np.ndarray[(b_len,), np.dtype[np.int8]]
     c_stream = np.ndarray[(c_len,), np.dtype[np.int32]]
 
     # Output tiles are split contiguously across cores, and the stream order is
@@ -107,14 +141,14 @@ def build(M, K, N, outdir, cores=1, col_stride=1, verbose=True):
         return TensorAccessPattern(tensor_dims=[total], offset=idx * chunk,
                                    sizes=[1, 1, 1, chunk], strides=[0, 0, 0, 1])
 
-    ab_chunk, c_chunk = ab_len // cores, c_len // cores
+    ab_chunk, c_chunk, b_chunk = ab_len // cores, c_len // cores, b_len // cores
 
     rt = Runtime()
     with rt.sequence(a_stream, b_stream, c_stream) as (a_arg, b_arg, c_arg):
         rt.start(*workers)
-        for i, (fa, fb, fc) in enumerate(fifos):
+        for i, (fa, fb, fc, fb3) in enumerate(fifos):
             rt.fill(fa.prod(), a_arg, tap=slice_tap(ab_len, ab_chunk, i))
-            rt.fill(fb.prod(), b_arg, tap=slice_tap(ab_len, ab_chunk, i))
+            rt.fill(fb3.prod(), b_arg, tap=slice_tap(b_len, b_chunk, i))
             rt.drain(fc.cons(), c_arg, tap=slice_tap(c_len, c_chunk, i), wait=True)
 
     mlir_mod = Program(device, rt).resolve_program()
@@ -129,7 +163,9 @@ def build(M, K, N, outdir, cores=1, col_stride=1, verbose=True):
         device=device,
         verbose=verbose,
     )
+    (out / "b_elems.txt").write_text(str(b_len))
     if verbose:
+        print(f"[gen] b_repeat={b_repeat}  b_len={b_len}")
         print(f"[gen] insts.bin {(out/'insts.bin').stat().st_size} B   "
               f"main.pdi {(out/'main.pdi').stat().st_size} B")
     return out

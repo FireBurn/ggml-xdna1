@@ -135,12 +135,22 @@ against 567 ms for the whole thing on the CPU. Two notes on that table:
   when only K*64 are distinct. That costs both the 247 ms memcpy and half the
   NPU's DMA.
 
-IRON can fix it: `ObjectFifo(..., repeat_count=n)` replays a descriptor from
-the MemTile without re-reading DDR, reached via `handle.forward()` since
-`repeat_count` is rejected on shim tiles. It compiles only when
-`M/64 + K/64 < 48` -- the MemTile DMA allows at most 48 BD blocks -- which
-covers the attention shapes but excludes the FFN ones that dominate, so it is
-not yet worth the API change of making B's size kernel-dependent.
+IRON can do it, and it was implemented and measured: `ObjectFifo(...,
+repeat_count=n)` replays a descriptor from the MemTile without re-reading DDR,
+reached via `handle.forward()` because `repeat_count` is rejected on shim
+tiles. Staging the K column as one large object (not K/64 small ones) keeps it
+inside the MemTile DMA's BD budget; the real limit is the kernel's M, since
+`repeat_count = M/64` exhausts the 24 BD IDs per channel at `M/64 = 12`.
+
+**It is 25% slower.** On 384x2048x64, staged runs 474 us against 379 us
+non-staged, while moving 6x less B data. The MemTile replay costs more latency
+than the DDR traffic it saves. End-to-end that was 104.6 t/s against 113.2 t/s.
+
+The capability is kept behind `XDNA1_STAGE_B=1` in the generator and defaults
+off, since a deeper MemTile buffer or a different core loop could change the
+trade. Chunking M to make staging legal is separately a loss: it costs a fixed
+~85 us submit plus a weight upload per chunk, so `pick_kernel()` minimises
+chunk count first and only lets staging break ties.
 
 ### The ceiling with this dataflow
 

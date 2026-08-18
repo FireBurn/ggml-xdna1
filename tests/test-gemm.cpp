@@ -59,12 +59,20 @@ int main(int argc, char** argv) {
     if (!drv.load_pdi(pdi.data(), pdi.size())) return 1;
 
     auto bo_a = drv.alloc_bo(s.a_elems(), BoType::Dev);
-    auto bo_b = drv.alloc_bo(s.b_elems(), BoType::Dev);
+    // b_elems.txt records the B stream length: kernels that stage B in the
+    // MemTile need only one copy of the K column, not one per M-tile.
+    size_t b_len = s.b_elems();
+    { std::ifstream f(dir + "/b_elems.txt"); if (f) { size_t v; if (f >> v) b_len = v; } }
+    auto bo_b = drv.alloc_bo(b_len, BoType::Dev);
     auto bo_c = drv.alloc_bo(s.c_elems() * sizeof(int32_t), BoType::Dev);
     if (!bo_a || !bo_b || !bo_c) { fprintf(stderr, "BO allocation failed\n"); return 1; }
 
     pack_a(A.data(), (int8_t*)bo_a->host_ptr, s);
-    pack_b(B.data(), (int8_t*)bo_b->host_ptr, s);
+    {
+        std::vector<int8_t> full(s.b_elems());
+        pack_b(B.data(), full.data(), s);
+        std::memcpy(bo_b->host_ptr, full.data(), b_len);   // first copy == all copies
+    }
     memset(bo_c->host_ptr, 0, s.c_elems() * sizeof(int32_t));
     bo_a->sync_to_device(); bo_b->sync_to_device(); bo_c->sync_to_device();
 
@@ -95,7 +103,7 @@ int main(int argc, char** argv) {
     auto t1 = std::chrono::high_resolution_clock::now();
     const double us   = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
     const double macs = (double)s.M * s.K * s.N;
-    const double bytes = (double)(s.a_elems() + s.b_elems() + s.c_elems() * 4);
+    const double bytes = (double)(s.a_elems() + b_len + s.c_elems() * 4);
     printf("      %.1f us/dispatch | %.2f MMAC | %.1f GMAC/s | %.2f GB/s DMA\n",
            us, macs / 1e6, macs / us / 1e3, bytes / us / 1e3);
     return 0;
