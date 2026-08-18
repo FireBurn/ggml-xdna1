@@ -94,6 +94,10 @@ struct Shard {
     Xdna1Driver drv;
     std::unique_ptr<BufferObject> bo_a, bo_b, bo_c;
     std::vector<int32_t> cstage;   // C for the shard's whole M range
+    // Which weight slice currently sits in bo_a, so it is not re-uploaded for
+    // every N-block. Weights do not change between blocks of the same matmul.
+    const void* a_src = nullptr;
+    size_t      a_off = SIZE_MAX;
 };
 
 // Fixed pool, so a dispatch does not pay thread creation. Shard 0 runs on the
@@ -470,8 +474,12 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
             const size_t c_chunk = part.c_elems();
             for (int64_t ch = 0; ch < chunks; ++ch) {
                 const size_t a_off = ((size_t)sh * chunks + ch) * a_chunk;
-                std::memcpy(S.bo_a->host_ptr, w.a.data() + a_off, a_chunk);
-                S.bo_a->sync_to_device(a_chunk);
+                if (S.a_src != w.a.data() || S.a_off != a_off) {
+                    std::memcpy(S.bo_a->host_ptr, w.a.data() + a_off, a_chunk);
+                    S.bo_a->sync_to_device(a_chunk);
+                    S.a_src = w.a.data();
+                    S.a_off = a_off;
+                }
 
                 if (!S.drv.setup_gemm_pipeline(0, kern->insts.data(), kern->insts.size(),
                                                *S.bo_a, *S.bo_b, *S.bo_c, kern->cu)) { ok = false; return; }
