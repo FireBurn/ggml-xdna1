@@ -1,0 +1,54 @@
+cmake_minimum_required(VERSION 3.16)
+project(ggml-xdna1 VERSION 0.2.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+find_package(Threads REQUIRED)
+
+# --- core: DRM driver + host tiling, no ggml dependency -----------------------
+add_library(xdna1-core STATIC src/xdna1-driver.cpp src/xdna1-tiling.cpp)
+target_include_directories(xdna1-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(xdna1-core PUBLIC Threads::Threads)
+
+add_executable(test-gemm tests/test-gemm.cpp)
+target_link_libraries(test-gemm PRIVATE xdna1-core)
+
+# --- ggml backend plugin, built only when ggml headers are located ------------
+# Point GGML_SOURCE_DIR at a llama.cpp/ggml checkout, e.g.
+#   cmake -B build -DGGML_SOURCE_DIR=/path/to/llama.cpp/ggml
+set(GGML_SOURCE_DIR "" CACHE PATH "Path to a ggml source tree (…/llama.cpp/ggml)")
+
+find_path(GGML_INCLUDE_DIR ggml-backend.h
+    HINTS ${GGML_SOURCE_DIR}/include $ENV{GGML_SOURCE_DIR}/include
+    PATH_SUFFIXES ggml)
+find_path(GGML_IMPL_INCLUDE_DIR ggml-backend-impl.h
+    HINTS ${GGML_SOURCE_DIR}/src $ENV{GGML_SOURCE_DIR}/src
+    PATH_SUFFIXES ggml)
+
+if(GGML_INCLUDE_DIR AND GGML_IMPL_INCLUDE_DIR)
+    message(STATUS "ggml headers: ${GGML_INCLUDE_DIR} (+ impl ${GGML_IMPL_INCLUDE_DIR})")
+    add_library(ggml-xdna1 SHARED src/ggml-xdna1.cpp)
+    target_include_directories(ggml-xdna1 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include ${GGML_INCLUDE_DIR} ${GGML_IMPL_INCLUDE_DIR})
+    target_link_libraries(ggml-xdna1 PRIVATE xdna1-core)
+    set_target_properties(ggml-xdna1 PROPERTIES PREFIX "lib" SUFFIX ".so")
+    install(TARGETS ggml-xdna1 LIBRARY DESTINATION lib)
+else()
+    message(STATUS "ggml headers not found -- backend plugin skipped. "
+                   "Configure with -DGGML_SOURCE_DIR=/path/to/llama.cpp/ggml to build it.")
+endif()
+
+install(TARGETS xdna1-core test-gemm
+    RUNTIME DESTINATION bin ARCHIVE DESTINATION lib)
+install(FILES include/ggml-xdna1.h DESTINATION include)

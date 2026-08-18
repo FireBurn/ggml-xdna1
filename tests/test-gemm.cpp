@@ -1,0 +1,100 @@
+// Correctness + throughput harness for the AIE2 INT8 GEMM kernel.
+//
+//   test-gemm <kernel-dir> <M> <K> <N> [iters]
+//
+// Computes C = A*B on the NPU and on the CPU and compares every element.
+// A kernel that has not passed this at K > 64 must not be trusted: the
+// predecessor kernels declared K=576 but had no K-accumulation loop in the
+// core, so they silently reduced over only the first 64 elements.
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <fstream>
+#include <random>
+#include <vector>
+
+#include "xdna1-driver.h"
+#include "xdna1-tiling.h"
+
+using namespace ggml_xdna1;
+
+static std::vector<uint8_t> slurp(const std::string& p) {
+    std::ifstream f(p, std::ios::binary | std::ios::ate);
+    if (!f) { fprintf(stderr, "cannot open %s\n", p.c_str()); exit(1); }
+    size_t n = f.tellg();
+    f.seekg(0);
+    std::vector<uint8_t> v(n);
+    f.read(reinterpret_cast<char*>(v.data()), n);
+    return v;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 5) { fprintf(stderr, "usage: %s <kernel-dir> <M> <K> <N> [iters]\n", argv[0]); return 2; }
+    const std::string dir = argv[1];
+    GemmShape s{ atoi(argv[2]), atoi(argv[3]), atoi(argv[4]) };
+    const int iters = argc > 5 ? atoi(argv[5]) : 100;
+    if (!s.valid()) { fprintf(stderr, "M, K and N must be positive multiples of %d\n", XDNA1_TILE); return 2; }
+
+    std::vector<int8_t>  A((size_t)s.M * s.K), B((size_t)s.K * s.N);
+    std::vector<int32_t> ref((size_t)s.M * s.N), got((size_t)s.M * s.N);
+    std::mt19937 rng(1234);
+    std::uniform_int_distribution<int> d(-8, 8);
+    for (auto& x : A) x = (int8_t)d(rng);
+    for (auto& x : B) x = (int8_t)d(rng);
+
+    for (int m = 0; m < s.M; ++m)
+        for (int n = 0; n < s.N; ++n) {
+            int32_t acc = 0;
+            for (int k = 0; k < s.K; ++k) acc += (int32_t)A[(size_t)m * s.K + k] * (int32_t)B[(size_t)k * s.N + n];
+            ref[(size_t)m * s.N + n] = acc;
+        }
+
+    Xdna1Driver drv;
+    if (!drv.init("/dev/accel/accel0")) return 1;
+    auto pdi  = slurp(dir + "/main.pdi");
+    auto ins  = slurp(dir + "/insts.bin");
+    if (!drv.load_pdi(pdi.data(), pdi.size())) return 1;
+
+    auto bo_a = drv.alloc_bo(s.a_elems(), BoType::Dev);
+    auto bo_b = drv.alloc_bo(s.b_elems(), BoType::Dev);
+    auto bo_c = drv.alloc_bo(s.c_elems() * sizeof(int32_t), BoType::Dev);
+    if (!bo_a || !bo_b || !bo_c) { fprintf(stderr, "BO allocation failed\n"); return 1; }
+
+    pack_a(A.data(), (int8_t*)bo_a->host_ptr, s);
+    pack_b(B.data(), (int8_t*)bo_b->host_ptr, s);
+    memset(bo_c->host_ptr, 0, s.c_elems() * sizeof(int32_t));
+    bo_a->sync_to_device(); bo_b->sync_to_device(); bo_c->sync_to_device();
+
+    if (!drv.setup_gemm_pipeline(0, ins.data(), ins.size(), *bo_a, *bo_b, *bo_c)) return 1;
+    uint64_t seq = 0;
+    if (!drv.submit_gemm_async(0, *bo_a, *bo_b, *bo_c, &seq)) return 1;
+    if (!drv.wait_gemm_seq(seq, 60000)) return 1;
+    bo_c->sync_from_device();
+    unpack_c((const int32_t*)bo_c->host_ptr, got.data(), s);
+
+    long bad = 0;
+    for (size_t i = 0; i < ref.size(); ++i)
+        if (ref[i] != got[i]) {
+            if (bad < 4) printf("  mismatch at [%zu,%zu]: npu=%d cpu=%d\n",
+                                i / s.N, i % s.N, got[i], ref[i]);
+            ++bad;
+        }
+    printf("%s  M=%d K=%d N=%d  %ld/%zu mismatches\n",
+           bad ? "FAIL" : "PASS", s.M, s.K, s.N, bad, ref.size());
+    if (bad) return 1;
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        if (!drv.submit_gemm_async(0, *bo_a, *bo_b, *bo_c, &seq)) return 1;
+        if (!drv.wait_gemm_seq(seq, 60000)) return 1;
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+    const double us   = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+    const double macs = (double)s.M * s.K * s.N;
+    const double bytes = (double)(s.a_elems() + s.b_elems() + s.c_elems() * 4);
+    printf("      %.1f us/dispatch | %.2f MMAC | %.1f GMAC/s | %.2f GB/s DMA\n",
+           us, macs / 1e6, macs / us / 1e3, bytes / us / 1e3);
+    return 0;
+}

@@ -1,0 +1,110 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <vector>
+#include <string>
+#include <memory>
+#include <mutex>
+
+namespace ggml_xdna1 {
+
+enum class BoType {
+    DevHeap = 2,
+    Dev     = 3,
+    Cmd     = 4,
+    Share   = 1,
+};
+
+struct BufferObject {
+    uint32_t handle = 0;
+    uint64_t xdna_addr = 0;
+    uint64_t size = 0;
+    BoType   type = BoType::Dev;
+    void*    host_ptr = nullptr;
+    int      fd = -1;
+
+    void sync_to_device(size_t sz = 0);
+    void sync_from_device(size_t sz = 0);
+    void free();
+};
+
+class Xdna1Driver {
+public:
+    Xdna1Driver();
+    ~Xdna1Driver();
+
+    bool init(const std::string& dev_node = "/dev/accel/accel0");
+    void close();
+
+    bool load_pdi(const uint8_t* pdi_data, size_t pdi_size);
+    bool load_pdi_from_file(const std::string& pdi_path);
+
+    std::unique_ptr<BufferObject> alloc_bo(size_t size, BoType type = BoType::Dev);
+
+    bool execute_gemm(
+        const uint8_t* inst_template,
+        size_t inst_size,
+        const BufferObject& bo_a,
+        const BufferObject& bo_b,
+        const BufferObject& bo_c,
+        uint32_t timeout_ms = 5000
+    );
+
+    bool setup_gemm_pipeline(
+        int buf_idx,
+        const uint8_t* inst_template,
+        size_t inst_size,
+        const BufferObject& bo_a,
+        const BufferObject& bo_b,
+        const BufferObject& bo_c
+    );
+
+    // Submits one dispatch and reports the timeline fence point in *out_seq.
+    // Returns false on failure. Note that seq 0 is a *valid* fence point (it is
+    // the first command ever submitted on a hardware context), so success must
+    // never be inferred from a non-zero seq.
+    bool submit_gemm_async(
+        int buf_idx,
+        const BufferObject& bo_a,
+        const BufferObject& bo_b,
+        const BufferObject& bo_c,
+        uint64_t* out_seq
+    );
+
+    bool wait_gemm_seq(uint64_t seq, uint32_t timeout_ms = 5000);
+
+    bool submit_gemm_batch(
+        const std::vector<uint32_t>& cmd_handles,
+        const std::vector<uint32_t>& arg_handles,
+        uint32_t timeout_ms = 5000
+    );
+
+    bool is_initialized() const { return m_initialized; }
+
+
+private:
+    int m_fd = -1;
+    bool m_initialized = false;
+    uint32_t m_hwctx_handle = 0;
+    uint32_t m_syncobj_handle = 0;
+
+    // 64MB Dev Heap
+    size_t m_heap_size = 64 * 1024 * 1024;
+    uint32_t m_heap_bo_handle = 0;
+    void* m_heap_ptr = nullptr;
+    void* m_anon_ptr = nullptr;
+    size_t m_anon_size = 0;
+
+    std::unique_ptr<BufferObject> m_pdi_bo;
+    std::unique_ptr<BufferObject> m_exec_bo[4];
+    std::unique_ptr<BufferObject> m_inst_bo[4];
+
+    std::mutex m_mutex;
+
+
+    void patch_insts(uint8_t* inst_buf, size_t inst_size, const std::vector<uint64_t>& addrs);
+};
+
+} // namespace ggml_xdna1
+

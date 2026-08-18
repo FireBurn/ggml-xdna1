@@ -1,0 +1,143 @@
+# ggml-xdna1
+
+A GGML backend for the AMD Ryzen AI **XDNA1 / AIE2** NPU, talking directly to the
+upstream Linux `amdxdna` DRM driver via `/dev/accel/accel0`. No XRT userspace.
+
+Hardware: Ryzen 7040 (Phoenix) / 8040 (Hawk Point). Developed on a Ryzen 9 8945HS.
+
+## Status
+
+| Component | State |
+| :-- | :-- |
+| Direct DRM UAPI driver (BO alloc, hwctx, PDI load, exec, timeline fences) | working |
+| AIE2 INT8 GEMM kernel with real K-accumulation | working, verified vs CPU |
+| Host tiling / packing layer | working, verified vs CPU |
+| `test-gemm` correctness + throughput harness | working |
+| GGML backend plugin (`libggml-xdna1.so`) | in progress |
+
+Every number below is reproducible with the command printed next to it. Nothing
+in this README is estimated.
+
+## Measured kernel performance
+
+Single AIE2 column, one core tile, INT8 x INT8 -> INT32.
+
+```
+$ ./build/bin/test-gemm kernels/gemm_<M>x<K>x<N> <M> <K> <N> 50
+```
+
+| M x K x N | MACs | us/dispatch | GMAC/s | DMA GB/s | correctness |
+| :-- | --: | --: | --: | --: | :-- |
+| 64 x 512 x 64 | 2.10 M | 92.5 | 22.7 | 0.89 | PASS 0/4096 |
+| 512 x 512 x 64 | 16.78 M | 185.3 | 90.5 | 3.54 | PASS 0/32768 |
+| 1024 x 1024 x 64 | 67.11 M | 497.2 | 135.0 | 4.75 | PASS 0/65536 |
+| 2304 x 2304 x 64 | 339.74 M | 2069.8 | 164.1 | 5.41 | PASS 0/147456 |
+| 4096 x 64 x 64 | 16.78 M | 235.3 | 71.3 | 6.69 | PASS 0/262144 |
+
+The last two rows are the interesting pair: identical MAC counts, 2.4x the
+bytes, but only 1.26x the time -- so this is not DMA-bound. Fitting
+`t = overhead + bytes/BW + MACs/C` across all five shapes gives
+
+| term | value |
+| :-- | --: |
+| fixed dispatch overhead | 85.3 us |
+| shim DMA bandwidth | 19.1 GB/s |
+| compute, one core tile | 242 GMAC/s |
+
+which predicts every measured point above to within 6% over a 22x range of
+shapes. At the 2304 shape the 2070 us splits as 85 us overhead, 585 us DMA and
+1401 us compute -- **compute-bound, on one of the 20 core tiles this device
+has.** The `GMAC/s` column in the table is the end-to-end rate including
+overhead and DMA, which is why it reads lower than 242.
+
+## Honest assessment: what this can and cannot beat
+
+The relevant baseline is llama.cpp's CPU backend on the same machine:
+
+```
+$ llama-bench -m gemma-2-2b-it-Q4_K_M.gguf -p 64 -n 64 -t 8
+| gemma2 2B Q4_K_M | pp64 | 198.49 t/s |   <- 408 GMAC/s
+| gemma2 2B Q4_K_M | tg64 |  26.09 t/s |
+```
+
+**Token generation (decode) is not winnable on this hardware.** Decode is
+memory-bandwidth bound, and the NPU is on the wrong side of two ratios at once:
+
+* it needs INT8 weights -- 2.6 GB for a 2.6B model, against 1.59 GB of Q4_K_M
+  that the CPU reads;
+* it reaches ~19 GB/s through the shim, against ~65 GB/s of DDR5 available to
+  the CPU.
+
+Streaming 2.61 GB at 19.1 GB/s is ~136 ms per token, i.e. ~7.3 t/s against the
+CPU's 26.09 t/s. More cores do not help -- this is a bandwidth wall, not a
+compute one. **This backend should leave decode on the CPU.**
+
+**Prefill and batched decode are winnable.** They are compute-bound and reuse
+each weight across many tokens, and compute is exactly where the headroom is:
+one core tile does 242 GMAC/s against the CPU's 408 GMAC/s, and an AIE2 column
+has 4 core tiles (the npu1 device has 5 columns). Four tiles at perfect scaling
+would be ~970 GMAC/s, ~2.4x the CPU. That multi-core kernel is not yet built,
+so this is a projection from the measured single-tile rate, not a result.
+
+## Building
+
+### Kernels (needs mlir-aie)
+
+```bash
+MLIR_AIE_VENV=/path/to/venv-with-mlir_aie ./kernel/build_kernels.sh
+```
+
+Kernels land in `kernels/gemm_<M>x<K>x<N>/` as `main.pdi` + `insts.bin`.
+
+### Host code
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+./build/bin/test-gemm kernels/gemm_2304x2304x64 2304 2304 64
+```
+
+To also build the ggml plugin, point at a ggml source tree:
+
+```bash
+cmake -B build -DGGML_SOURCE_DIR=/path/to/llama.cpp/ggml
+```
+
+## Kernel design
+
+`kernel/gen_gemm.py` emits an mlir-aie (IRON) design. The core tile is fixed at
+64x64x64 so the working set fits AIE2's 64 KB core data memory (A 4 KB + B 4 KB
++ C 16 KB, double buffered = 48 KB). Problem size is carried by looping in the
+core, not by growing the tile:
+
+```python
+for _ in range_(out_tiles):          # M/64 * N/64
+    elem_c = c_out.acquire(1); zero_fn(elem_c)
+    for _ in range_(n_kt):           # K/64  -- the accumulation loop
+        ea = a_in.acquire(1); eb = b_in.acquire(1)
+        mm_fn(ea, eb, elem_c)        # mm() is C += A*B
+        a_in.release(1); b_in.release(1)
+    c_out.release(1)
+```
+
+The host pre-packs A and B into the (4,8,8) MMUL micro-tile order the core
+expects, so every shim DMA is a flat contiguous stream. Expressing that layout
+as a shim access pattern instead would need more descriptor dimensions than the
+hardware has.
+
+## Note on earlier revisions
+
+The kernels this project previously shipped (`layer576`, `layer1536`) declared
+K=576 but their generated core body had no K-accumulation loop -- one `acquire`,
+one `matmul`, no loop -- so they reduced over only the first 64 elements of K
+and discarded 8/9ths of the data they streamed. Any result with K > 64 was
+wrong. The old correctness test only ever covered 64x64x64, the single shape
+where the missing loop does not matter, so this went unnoticed.
+
+Earlier published benchmark tables measured a fixed-shape dispatch loop against
+a hardcoded baseline and reported the result as model tokens/sec. Those numbers
+were withdrawn; the tables above replace them.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
