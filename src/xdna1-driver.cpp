@@ -359,6 +359,40 @@ bool Xdna1Driver::load_pdi(const uint8_t* pdi_data, size_t pdi_size) {
     return true;
 }
 
+size_t Xdna1Driver::load_kernels(const std::vector<std::pair<const uint8_t*, size_t>>& pdis) {
+    if (!m_initialized || pdis.empty()) return 0;
+
+    m_pdi_bos.clear();
+    for (const auto& p : pdis) {
+        auto bo = alloc_bo(p.second, BoType::Dev);
+        if (!bo) return 0;
+        std::memcpy(bo->host_ptr, p.first, p.second);
+        bo->sync_to_device();
+        m_pdi_bos.push_back(std::move(bo));
+    }
+
+    const size_t n = m_pdi_bos.size();
+    std::vector<uint8_t> blob(sizeof(uint16_t) * 4 + n * sizeof(amdxdna_cu_config), 0);
+    auto* cfg = reinterpret_cast<amdxdna_hwctx_param_config_cu*>(blob.data());
+    cfg->num_cus = static_cast<uint16_t>(n);
+    for (size_t i = 0; i < n; ++i) {
+        cfg->cu_configs[i].cu_bo   = m_pdi_bos[i]->handle;
+        cfg->cu_configs[i].cu_func = 0;
+    }
+
+    amdxdna_drm_config_hwctx hc = {};
+    hc.handle = m_hwctx_handle;
+    hc.param_type = DRM_AMDXDNA_HWCTX_CONFIG_CU;
+    hc.param_val = reinterpret_cast<uintptr_t>(blob.data());
+    hc.param_val_size = static_cast<uint32_t>(blob.size());
+    if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_CONFIG_HWCTX, &hc) != 0) {
+        std::cerr << "[ggml-xdna1] CONFIG_HWCTX with " << n << " CUs failed: "
+                  << strerror(errno) << std::endl;
+        return 0;
+    }
+    return n;
+}
+
 bool Xdna1Driver::load_pdi_from_file(const std::string& pdi_path) {
     std::ifstream file(pdi_path, std::ios::binary | std::ios::ate);
     if (!file) {
@@ -429,7 +463,8 @@ bool Xdna1Driver::setup_gemm_pipeline(
     size_t inst_size,
     const BufferObject& bo_a,
     const BufferObject& bo_b,
-    const BufferObject& bo_c
+    const BufferObject& bo_c,
+    int cu_index
 ) {
 
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -467,7 +502,7 @@ bool Xdna1Driver::setup_gemm_pipeline(
                       (payload_words << 12) |
                       (ERT_START_NPU << 23);
     pkt[0] = header;
-    pkt[1] = 0x1; // cu_mask
+    pkt[1] = 1u << cu_index; // cu_mask selects which registered kernel runs
 
     uint64_t inst_dev_addr = m_inst_bo[buf_idx]->xdna_addr;
     std::memcpy(&pkt[2], &inst_dev_addr, sizeof(uint64_t));

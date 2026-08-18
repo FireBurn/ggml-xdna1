@@ -42,6 +42,13 @@ public:
     bool load_pdi(const uint8_t* pdi_data, size_t pdi_size);
     bool load_pdi_from_file(const std::string& pdi_path);
 
+    // Registers several kernel PDIs as compute units on one hardware context.
+    // A kernel is compiled for a fixed M/K/N, so a model needing several GEMM
+    // shapes needs several PDIs; selecting between them per dispatch via the
+    // command's CU mask is far cheaper than reconfiguring the context.
+    // Returns the number of CUs registered, or 0 on failure.
+    size_t load_kernels(const std::vector<std::pair<const uint8_t*, size_t>>& pdis);
+
     std::unique_ptr<BufferObject> alloc_bo(size_t size, BoType type = BoType::Dev);
 
     bool execute_gemm(
@@ -59,7 +66,8 @@ public:
         size_t inst_size,
         const BufferObject& bo_a,
         const BufferObject& bo_b,
-        const BufferObject& bo_c
+        const BufferObject& bo_c,
+        int cu_index = 0
     );
 
     // Submits one dispatch and reports the timeline fence point in *out_seq.
@@ -104,6 +112,7 @@ private:
     void* m_anon_ptr = nullptr;
     size_t m_anon_size = 0;
 
+    std::vector<std::unique_ptr<BufferObject>> m_pdi_bos;
     std::unique_ptr<BufferObject> m_pdi_bo;
     std::unique_ptr<BufferObject> m_exec_bo[4];
     std::unique_ptr<BufferObject> m_inst_bo[4];

@@ -13,7 +13,8 @@ Hardware: Ryzen 7040 (Phoenix) / 8040 (Hawk Point). Developed on a Ryzen 9 8945H
 | AIE2 INT8 GEMM kernel with real K-accumulation | working, verified vs CPU |
 | Host tiling / packing layer | working, verified vs CPU |
 | `test-gemm` correctness + throughput harness | working |
-| GGML backend plugin (`libggml-xdna1.so`) | in progress |
+| Multi-kernel registration (one CU per GEMM shape) | working |
+| GGML backend plugin (`libggml-xdna1.so`) | working, correct, slower than CPU |
 
 Every number below is reproducible with the command printed next to it. Nothing
 in this README is estimated.
@@ -78,6 +79,59 @@ one core tile does 242 GMAC/s against the CPU's 408 GMAC/s, and an AIE2 column
 has 4 core tiles (the npu1 device has 5 columns). Four tiles at perfect scaling
 would be ~970 GMAC/s, ~2.4x the CPU. That multi-core kernel is not yet built,
 so this is a projection from the measured single-tile rate, not a result.
+
+## Running a model
+
+Gemma-4-E2B runs end to end on the NPU and produces **token-for-token
+identical output to the CPU backend** at `--temp 0`:
+
+```bash
+XDNA1_KERNELS=/path/to/kernels \
+GGML_BACKEND_PATH=/path/to/libggml-xdna1.so \
+llama-cli -m gemma-4-E2B-it-Q4_K_M.gguf -f prompt.txt -n 60 --temp 0 -t 8
+```
+
+Measured on Ryzen 9 8945HS, `llama-bench -p 128 -n 0 -t 8 -r 2`:
+
+| backend | pp128 |
+| :-- | --: |
+| CPU | 194.55 t/s |
+| XDNA1 | 81.91 t/s |
+
+**The NPU is currently 0.42x the CPU on prefill.** It is correct, not fast.
+Of the 1.545 s a 128-token prefill takes, ~974 ms is NPU dispatch time and
+~571 ms is host-side quantisation, packing and copying. The NPU averages
+~150 GMAC/s across the six Gemma-4 shapes:
+
+| kernel M x K | us/dispatch | GMAC/s |
+| :-- | --: | --: |
+| 1536 x 256 | 242.1 | 103.9 |
+| 256 x 1536 | 233.6 | 107.7 |
+| 2048 x 1536 | 1432.9 | 140.5 |
+| 6144 x 1536 | 3601.1 | 167.7 |
+| 1536 x 2048 | 1246.7 | 161.5 |
+| 1536 x 6144 | 3553.5 | 170.0 |
+
+Closing the gap needs roughly 2x more NPU throughput, which is exactly what
+using more than one of the sixteen core tiles would give -- see the multi-core
+known issue below. Host overhead is worth attacking after that, not before.
+
+Decode is deliberately left on the CPU: `supports_op()` rejects any matmul with
+fewer than `XDNA1_MIN_BATCH` (default 64) columns.
+
+### Building kernels for a different model
+
+A kernel is compiled per GEMM shape. Find the shapes a model needs from its
+weight tensors -- for a `MUL_MAT`, `M = ne1` and `K = ne0` of the weight -- and
+build one kernel per distinct pair. Gemma-4-E2B needs six:
+
+```bash
+SHAPES="1536,256,64 256,1536,64 2048,1536,64 6144,1536,64 1536,2048,64 1536,6144,64" \
+  ./kernel/build_kernels.sh
+```
+
+All of them are registered as separate compute units on one hardware context
+and selected per dispatch through the command's CU mask.
 
 ## Building
 
