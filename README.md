@@ -142,7 +142,38 @@ the MemTile without re-reading DDR, reached via `handle.forward()` since
 covers the attention shapes but excludes the FFN ones that dominate, so it is
 not yet worth the API change of making B's size kernel-dependent.
 
-Closing the gap needs both halves to come down; neither alone is enough:
+### The ceiling with this dataflow
+
+The NPU half alone is 544 ms against 567 ms for the CPU's *entire* prefill. So
+even driving every host cost to zero would only reach parity: this kernel
+cannot beat llama.cpp's CPU backend at prefill, and no amount of host tuning
+changes that.
+
+The reason is bytes, not arithmetic. Four columns give ~968 GMAC/s against the
+CPU's measured ~416 GMAC/s, so the NPU has 2.3x the compute. But the design
+streams **both** operands as `M*K*N/64` bytes each -- ~4956 MB per 128-token
+prefill -- where the CPU reads its Q4_K weights once, ~1.5 GB. That is 3.3x the
+traffic over a path that is ~3.4x slower.
+
+Two changes would fix it, and they are the same piece of work:
+
+1. **B resident in the MemTile.** `M*K` bytes of B are streamed when only
+   `K*64` are distinct. Halves the traffic.
+2. **A reused across N-tiles.** The core reloads each A tile once per N-tile,
+   so a 128-token prefill streams the weights twice and a 512-token prefill
+   eight times. Requires holding C for every N-tile in core memory
+   (`nt * 16 KB`), which bounds how far it goes.
+
+Together those take ~4956 MB to ~1239 MB, putting the NPU half near 180 ms.
+With the host costs below, that clears the CPU comfortably. Until then the
+honest position is that this backend is correct and roughly half CPU speed.
+
+Contexts do **not** contend for DMA, which was worth checking: a 5.1 MB/dispatch
+GEMM still scales 4.0x across four contexts (962 us wall for one, 961 us for
+four). The sub-linear scaling in the full model is host work sitting inside the
+dispatch phase, not the NPU.
+
+### Host costs, for when the dataflow is fixed
 
 | | NPU | host | pp128 |
 | :-- | --: | --: | --: |
