@@ -196,6 +196,11 @@ bool Xdna1Driver::init(const std::string& dev_node, int num_cols) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_initialized) return true;
 
+    if (const char* mb = getenv("XDNA1_HEAP_MB")) {
+        const long v = atol(mb);
+        if (v > 0) m_heap_size = (size_t)v * 1024 * 1024;
+    }
+
     m_fd = open(dev_node.c_str(), O_RDWR);
     if (m_fd < 0) {
         std::cerr << "[ggml-xdna] Failed to open " << dev_node << ": " << strerror(errno) << std::endl;

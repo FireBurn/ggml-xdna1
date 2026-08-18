@@ -28,8 +28,20 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <chrono>
 
 using namespace ggml_xdna1;
+
+// Set XDNA1_PROFILE=1 to print where mul_mat time goes.
+static bool xdna1_profile() { static bool p = getenv("XDNA1_PROFILE") != nullptr; return p; }
+static double g_t_wq = 0, g_t_aq = 0, g_t_acp = 0, g_t_bpk = 0, g_t_npu = 0, g_t_out = 0;
+struct Stopwatch {
+    std::chrono::high_resolution_clock::time_point t0;
+    double* sink;
+    explicit Stopwatch(double* s) : t0(std::chrono::high_resolution_clock::now()), sink(s) {}
+    ~Stopwatch() { if (xdna1_profile()) *sink += std::chrono::duration<double, std::milli>(
+                       std::chrono::high_resolution_clock::now() - t0).count(); }
+};
 
 #define XDNA1_LOG(fmt, ...) fprintf(stderr, "[xdna1] " fmt "\n", ##__VA_ARGS__)
 
@@ -202,6 +214,7 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
     // --- weights: dequantise, per-row INT8 quantise, pack. Cached by pointer.
     auto it = ctx->wcache.find(src0->data);
     if (it == ctx->wcache.end()) {
+        Stopwatch sw(&g_t_wq);
         PackedWeight w;
         w.M = (int)M; w.K = (int)K;
         w.scale.resize(M);
@@ -232,6 +245,7 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
     ctx->q8.resize((size_t)N * K);
     ctx->bscale.assign(N, 0.0f);
     {
+        Stopwatch sw(&g_t_aq);
         const auto* tr = ggml_get_type_traits(src1->type);
         const char* base = static_cast<const char*>(src1->data);
         for (int64_t n = 0; n < N; ++n) {
@@ -252,8 +266,9 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
         }
     }
 
-    std::memcpy(ctx->bo_a->host_ptr, w.a.data(), w.a.size());
-    ctx->bo_a->sync_to_device(w.a.size());
+    { Stopwatch sw(&g_t_acp);
+      std::memcpy(ctx->bo_a->host_ptr, w.a.data(), w.a.size());
+      ctx->bo_a->sync_to_device(w.a.size()); }
 
     ctx->cbuf.resize(shape.c_elems());
     float* dst_f = static_cast<float*>(dst->data);
@@ -262,6 +277,7 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
         // B tile block: columns [blk*64, blk*64+64), zero padded.
         // The stream wants B repeated once per M-tile, but with a single N-tile
         // every repeat is byte-identical, so build one copy and replicate it.
+        Stopwatch* swb = new Stopwatch(&g_t_bpk);
         const size_t kspan = (size_t)shape.kt() * TILE * TILE;
         ctx->bblock.assign(kspan, 0);
         for (int kt = 0; kt < shape.kt(); ++kt) {
@@ -280,6 +296,7 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
         for (int mt = 0; mt < shape.mt(); ++mt)
             std::memcpy(bdst + (size_t)mt * kspan, ctx->bblock.data(), kspan);
         ctx->bo_b->sync_to_device(shape.b_elems());
+        delete swb;
 
         // Re-arm the pipeline for this shape's kernel. The instruction stream
         // is a few hundred bytes, so re-patching per dispatch is far cheaper
@@ -290,21 +307,27 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
         }
 
         uint64_t seq = 0;
+        { Stopwatch sw(&g_t_npu);
         if (!ctx->drv.submit_gemm_async(0, *ctx->bo_a, *ctx->bo_b, *ctx->bo_c, &seq)) return false;
         if (!ctx->drv.wait_gemm_seq(seq, 60000)) return false;
-        ctx->bo_c->sync_from_device(shape.c_elems() * sizeof(int32_t));
+        ctx->bo_c->sync_from_device(shape.c_elems() * sizeof(int32_t)); }
 
+        Stopwatch swo(&g_t_out);
         const int32_t* c = static_cast<const int32_t*>(ctx->bo_c->host_ptr);
-        for (int mt = 0; mt < shape.mt(); ++mt) {
-            const int32_t* tile = c + (size_t)mt * TILE * TILE;
-            for (int m = 0; m < TILE; ++m) {
-                const int64_t gm = mt * TILE + m;
-                const float sa = w.scale[gm];
-                for (int n = 0; n < TILE; ++n) {
-                    const int64_t gn = blk * TILE + n;
-                    if (gn >= N) continue;
-                    dst_f[gn * M + gm] = (float)tile[tile_off_c(m, n)] * sa * ctx->bscale[gn];
-                }
+        // dst is column-major in this layout (ne0 = M is contiguous), so walk
+        // n on the outside and m on the inside: that makes the writes
+        // sequential instead of striding by M floats per element.
+        const int n_valid = (int)std::min<int64_t>(TILE, N - blk * TILE);
+        for (int n = 0; n < n_valid; ++n) {
+            const int64_t gn = blk * TILE + n;
+            const float sb = ctx->bscale[gn];
+            float* out = dst_f + gn * M;
+            for (int mt = 0; mt < shape.mt(); ++mt) {
+                const int32_t* tile = c + (size_t)mt * TILE * TILE;
+                const float* sa = w.scale.data() + mt * TILE;
+                float* o = out + mt * TILE;
+                for (int m = 0; m < TILE; ++m)
+                    o[m] = (float)tile[tile_off_c(m, n)] * sa[m] * sb;
             }
         }
     }
@@ -316,6 +339,12 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
 static const char* xdna1_get_name(ggml_backend_t) { return "XDNA1"; }
 
 static void xdna1_free(ggml_backend_t backend) {
+    if (xdna1_profile()) {
+        const double tot = g_t_wq + g_t_aq + g_t_acp + g_t_bpk + g_t_npu + g_t_out;
+        XDNA1_LOG("profile (ms): weight-quant %.0f  act-quant %.0f  A-copy %.0f  "
+                  "B-pack %.0f  NPU %.0f  output %.0f  | total %.0f",
+                  g_t_wq, g_t_aq, g_t_acp, g_t_bpk, g_t_npu, g_t_out, tot);
+    }
     delete static_cast<xdna1_context*>(backend->context);
     delete backend;
 }

@@ -96,12 +96,13 @@ Measured on Ryzen 9 8945HS, `llama-bench -p 128 -n 0 -t 8 -r 2`:
 | backend | pp128 |
 | :-- | --: |
 | CPU | 194.55 t/s |
-| XDNA1 | 81.91 t/s |
+| XDNA1 | 94.29 t/s |
 
-**The NPU is currently 0.42x the CPU on prefill.** It is correct, not fast.
-Of the 1.545 s a 128-token prefill takes, ~974 ms is NPU dispatch time and
-~571 ms is host-side quantisation, packing and copying. The NPU averages
-~150 GMAC/s across the six Gemma-4 shapes:
+**The NPU is currently 0.48x the CPU on prefill.** It is correct, not fast.
+Set `XDNA1_PROFILE=1` to see where the time goes; per 128-token prefill it is
+roughly 532 ms NPU dispatch against 422 ms of host quantisation, packing and
+copying, plus a one-time ~3 s to dequantise and repack every weight at first
+use. The NPU averages ~150 GMAC/s across the six Gemma-4 shapes:
 
 | kernel M x K | us/dispatch | GMAC/s |
 | :-- | --: | --: |
@@ -112,9 +113,32 @@ Of the 1.545 s a 128-token prefill takes, ~974 ms is NPU dispatch time and
 | 1536 x 2048 | 1246.7 | 161.5 |
 | 1536 x 6144 | 3553.5 | 170.0 |
 
-Closing the gap needs roughly 2x more NPU throughput, which is exactly what
-using more than one of the sixteen core tiles would give -- see the multi-core
-known issue below. Host overhead is worth attacking after that, not before.
+Closing the gap needs both halves to come down; neither alone is enough:
+
+| | NPU | host | pp128 |
+| :-- | --: | --: | --: |
+| today | 532 ms | 422 ms | 94 t/s |
+| with 4 core tiles | 133 ms | 422 ms | 154 t/s |
+| with 4 core tiles + host halved | 133 ms | 211 ms | 265 t/s |
+
+The CPU is 194 t/s, so multi-core alone still loses. See the multi-core known
+issue below for why that half is currently blocked.
+
+Three host-side findings worth recording, since two of them are the opposite of
+what the shapes suggest:
+
+* **Do not use OpenMP here.** Parallelising the packing and output loops made
+  prefill *four times slower* (94 -> 18 t/s): the loops run tens to a hundred
+  iterations and are called thousands of times, so fork/join dominates.
+* The output loop was writing `dst[n*M + m]`, striding by M floats per element.
+  Swapping the loop order to make those writes sequential took it from 316 ms
+  to 100 ms on its own.
+* Caching quantised activations across matmuls does nothing. Q/K/V do share an
+  input mathematically, but each matmul's `src1` is a distinct tensor because
+  the norms between them run on the CPU and produce new nodes.
+
+Device-heap residency for weights is not possible: `CREATE_BO` on a DEV_HEAP
+larger than 64 MB fails with `ENOSPC`, against ~900 MB of packed weights.
 
 Decode is deliberately left on the CPU: `supports_op()` rejects any matmul with
 fewer than `XDNA1_MIN_BATCH` (default 64) columns.

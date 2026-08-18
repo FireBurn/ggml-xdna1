@@ -14,6 +14,15 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
+option(XDNA1_NATIVE "Build for the host CPU (-march=native)" ON)
+if(XDNA1_NATIVE)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-march=native" XDNA1_HAS_NATIVE)
+    if(XDNA1_HAS_NATIVE)
+        add_compile_options(-march=native)
+    endif()
+endif()
+
 find_package(Threads REQUIRED)
 
 # --- core: DRM driver + host tiling, no ggml dependency -----------------------
