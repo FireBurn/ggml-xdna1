@@ -49,6 +49,17 @@ namespace {
 
 constexpr int TILE = XDNA1_TILE;  // 64
 
+// The driver's device heap. All three operands of one dispatch live here at
+// once: A and B are M*K bytes each (B is replicated per M-tile) and C is
+// M*64*4. A kernel needing more than this cannot be used, and must not be
+// allowed to size the shared buffers -- one oversized kernel in the directory
+// would otherwise fail allocation and disable the whole backend.
+constexpr size_t HEAP_BYTES = 64ull * 1024 * 1024;
+
+size_t dispatch_bytes(int M, int K, int N) {
+    return 2ull * M * K + (size_t)M * N * sizeof(int32_t);
+}
+
 struct Kernel {
     int M = 0, K = 0, N = 0;
     std::vector<uint8_t> pdi;
@@ -108,6 +119,11 @@ std::vector<Kernel> discover_kernels(const std::string& dir) {
         snprintf(canon, sizeof(canon), "gemm_%dx%dx%d", M, K, N);
         if (strcmp(canon, e->d_name) != 0) continue;
         if (N != TILE) continue;  // only N == 64 kernels are usable here
+        if (dispatch_bytes(M, K, N) > HEAP_BYTES) {
+            XDNA1_LOG("skipping %s: needs %zu MiB of the %zu MiB device heap",
+                      e->d_name, dispatch_bytes(M, K, N) >> 20, HEAP_BYTES >> 20);
+            continue;
+        }
         Kernel k;
         k.M = M; k.K = K; k.N = N;
         k.pdi   = read_file(dir + "/" + e->d_name + "/main.pdi");
