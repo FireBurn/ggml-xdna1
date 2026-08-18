@@ -95,10 +95,11 @@ Measured on Ryzen 9 8945HS, `llama-bench -p 128 -n 0 -t 8 -r 2`:
 
 | backend | pp128 |
 | :-- | --: |
-| CPU | 194.55 t/s |
-| XDNA1 | 94.29 t/s |
+| CPU | 225.62 t/s |
+| XDNA1 (4 contexts) | 83.22 t/s |
 
-**The NPU is currently 0.48x the CPU on prefill.** It is correct, not fast.
+**The NPU is currently 0.37x the CPU on prefill**, with every one of the
+model's twelve GEMM shapes offloaded. It is correct, not fast.
 Set `XDNA1_PROFILE=1` to see where the time goes; per 128-token prefill it is
 roughly 532 ms NPU dispatch against 422 ms of host quantisation, packing and
 copying, plus a one-time ~3 s to dequantise and repack every weight at first
@@ -220,10 +221,39 @@ were withdrawn; the tables above replace them.
 
 MIT. See [LICENSE](LICENSE).
 
+## Using more than one core tile
+
+NPU1 has four columns. The way to use them is **four hardware contexts driven
+from four threads**, not a multi-worker kernel. Commands serialise within a
+context but the firmware partitions spatially across contexts, so N contexts
+run N GEMMs genuinely in parallel. Measured on one 576x576x64 GEMM:
+
+| | wall per round | per GEMM |
+| :-- | --: | --: |
+| 1 context | 216.4 us | 216.4 us |
+| 2 contexts | 222.6 us | 111.3 us |
+| 4 contexts | 213.8 us | 53.4 us |
+
+That is 4.05x, and it uses only the single-worker kernels that are known good.
+Submitting several commands to *one* context does not help -- four commands
+took 1030 us against 214 us for one, i.e. serialised.
+
+The backend shards each matmul's M dimension across contexts, which needs a
+kernel for the per-shard M as well as the full M; `shard_count()` picks the
+largest split it has kernels for and falls back to 1. `XDNA1_CONTEXTS` sets the
+count (default 4). On Gemma-4-E2B prefill:
+
+| contexts | pp128 |
+| --: | --: |
+| 1 | 47.3 t/s |
+| 2 | 60.4 t/s |
+| 4 | 83.2 t/s |
+
 ## Known issue: multi-core kernels
 
 `gen_gemm.py --cores N` compiles and runs, but only some workers produce
-output. With `--cores 4` (one worker pinned per column) workers 0 and 2 write
+output. **Use multiple hardware contexts instead (above); this path is a dead
+end and is kept only because the diagnosis is worth having.** With `--cores 4` (one worker pinned per column) workers 0 and 2 write
 correct results and workers 1 and 3 never write at all:
 
 ```

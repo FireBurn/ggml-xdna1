@@ -29,12 +29,17 @@
 #include <unordered_map>
 #include <vector>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <thread>
 
 using namespace ggml_xdna1;
 
 // Set XDNA1_PROFILE=1 to print where mul_mat time goes.
 static bool xdna1_profile() { static bool p = getenv("XDNA1_PROFILE") != nullptr; return p; }
 static double g_t_wq = 0, g_t_aq = 0, g_t_acp = 0, g_t_bpk = 0, g_t_npu = 0, g_t_out = 0;
+// Sinks are only ever written from the calling thread; phases that fan out to
+// the pool are timed around the whole pool.run() call, giving wall time.
 struct Stopwatch {
     std::chrono::high_resolution_clock::time_point t0;
     double* sink;
@@ -74,11 +79,66 @@ struct PackedWeight {
     int M = 0, K = 0;
 };
 
-struct xdna1_context {
+// One hardware context. The firmware serialises commands within a context but
+// partitions spatially across them, so N contexts driven from N threads run N
+// GEMMs genuinely in parallel -- measured at 4.05x for four. A multi-worker
+// kernel does not achieve this; it hangs (see README).
+struct Shard {
     Xdna1Driver drv;
-    std::vector<Kernel> kernels;
     std::unique_ptr<BufferObject> bo_a, bo_b, bo_c;
-    size_t cap_a = 0, cap_b = 0, cap_c = 0;
+    std::vector<int8_t> bblock;
+};
+
+// Fixed pool, so a dispatch does not pay thread creation. Shard 0 runs on the
+// calling thread.
+class ShardPool {
+public:
+    void start(int n) {
+        m_n = n;
+        for (int i = 1; i < n; ++i) m_th.emplace_back([this, i] { loop(i); });
+    }
+    ~ShardPool() {
+        { std::unique_lock<std::mutex> lk(m_m); m_stop = true; }
+        m_go.notify_all();
+        for (auto& t : m_th) t.join();
+    }
+    void run(int n, const std::function<void(int)>& fn) {
+        if (n <= 1) { fn(0); return; }
+        { std::unique_lock<std::mutex> lk(m_m);
+          m_fn = &fn; m_active = n - 1; ++m_epoch; m_upto = n; }
+        m_go.notify_all();
+        fn(0);
+        std::unique_lock<std::mutex> lk(m_m);
+        m_done.wait(lk, [&] { return m_active == 0; });
+    }
+private:
+    void loop(int idx) {
+        uint64_t seen = 0;
+        for (;;) {
+            std::unique_lock<std::mutex> lk(m_m);
+            m_go.wait(lk, [&] { return m_stop || (m_epoch != seen && idx < m_upto); });
+            if (m_stop) return;
+            seen = m_epoch;
+            const auto* fn = m_fn;
+            lk.unlock();
+            (*fn)(idx);
+            lk.lock();
+            if (--m_active == 0) m_done.notify_one();
+        }
+    }
+    std::vector<std::thread> m_th;
+    std::mutex m_m;
+    std::condition_variable m_go, m_done;
+    const std::function<void(int)>* m_fn = nullptr;
+    uint64_t m_epoch = 0;
+    int m_active = 0, m_upto = 0, m_n = 1;
+    bool m_stop = false;
+};
+
+struct xdna1_context {
+    std::vector<std::unique_ptr<Shard>> shards;
+    ShardPool pool;
+    std::vector<Kernel> kernels;
 
     std::unordered_map<const void*, PackedWeight> wcache;
 
@@ -86,8 +146,6 @@ struct xdna1_context {
     std::vector<float>   f32;
     std::vector<int8_t>  q8;
     std::vector<float>   bscale;
-    std::vector<int8_t>  bblock;
-    std::vector<int32_t> cbuf;
 
     int  min_batch = 64;
     bool ok = false;
@@ -140,6 +198,14 @@ std::vector<Kernel> discover_kernels(const std::string& dir) {
 const Kernel* find_kernel(const xdna1_context* ctx, int64_t M, int64_t K) {
     for (const auto& k : ctx->kernels) if (k.M == M && k.K == K) return &k;
     return nullptr;
+}
+
+// Largest number of shards this matmul can be split across: M must divide
+// evenly and a kernel must exist for the per-shard M. Falls back to 1.
+int shard_count(const xdna1_context* ctx, int64_t M, int64_t K) {
+    for (int n = (int)ctx->shards.size(); n > 1; --n)
+        if (M % n == 0 && find_kernel(ctx, M / n, K)) return n;
+    return 1;
 }
 
 // dst[m*K + k] = row-major f32 view of src0, dequantised
@@ -221,11 +287,15 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1];
 
-    const Kernel* kern = find_kernel(ctx, M, K);
+    if (!find_kernel(ctx, M, K)) return false;
+    const int nsh = shard_count(ctx, M, K);
+    const int64_t Mw = M / nsh;                      // rows per shard
+    const Kernel* kern = find_kernel(ctx, Mw, K);
     if (!kern) return false;
 
-    GemmShape shape{ (int)M, (int)K, TILE };
-    if (!shape.valid()) return false;
+    GemmShape full{ (int)M,  (int)K, TILE };         // packing layout for the weight
+    GemmShape part{ (int)Mw, (int)K, TILE };         // what one shard dispatches
+    if (!full.valid() || !part.valid()) return false;
 
     // --- weights: dequantise, per-row INT8 quantise, pack. Cached by pointer.
     auto it = ctx->wcache.find(src0->data);
@@ -249,101 +319,115 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
             for (int64_t k = 0; k < K; ++k)
                 q[k] = (int8_t)std::lround(std::max(-127.0f, std::min(127.0f, r[k] * inv)));
         }
-        w.a.resize(shape.a_elems());
-        pack_a(rows.data(), w.a.data(), shape);
+        // Stream order is M-tile major, so each shard's rows are a contiguous
+        // slice of the packed buffer and no reshuffling is needed to split.
+        w.a.resize(full.a_elems());
+        pack_a(rows.data(), w.a.data(), full);
         it = ctx->wcache.emplace(src0->data, std::move(w)).first;
     }
     const PackedWeight& w = it->second;
 
     // --- activations: per-column INT8 quantise (a column of B is a row of src1)
     const int64_t n_blocks = (N + TILE - 1) / TILE;
-    ctx->f32.resize((size_t)N * K);
+    if (src1->type != GGML_TYPE_F32) ctx->f32.resize((size_t)N * K);
     ctx->q8.resize((size_t)N * K);
     ctx->bscale.assign(N, 0.0f);
     {
         Stopwatch sw(&g_t_aq);
         const auto* tr = ggml_get_type_traits(src1->type);
+        const bool is_f32 = src1->type == GGML_TYPE_F32;
         const char* base = static_cast<const char*>(src1->data);
         for (int64_t n = 0; n < N; ++n) {
             const char* row = base + n * src1->nb[1];
-            float* out = ctx->f32.data() + n * K;
-            if (src1->type == GGML_TYPE_F32) std::memcpy(out, row, K * sizeof(float));
-            else if (tr && tr->to_float)     tr->to_float(row, out, K);
-            else                             std::memset(out, 0, K * sizeof(float));
+            // For an f32 source, read the row in place: copying it into a
+            // scratch buffer first is a full N*K memcpy for nothing.
+            const float* in;
+            if (is_f32) {
+                in = reinterpret_cast<const float*>(row);
+            } else {
+                float* tmp = ctx->f32.data() + n * K;
+                if (tr && tr->to_float) tr->to_float(row, tmp, K);
+                else                    std::memset(tmp, 0, K * sizeof(float));
+                in = tmp;
+            }
 
             float mx = 0.0f;
-            for (int64_t k = 0; k < K; ++k) mx = std::max(mx, std::fabs(out[k]));
+            for (int64_t k = 0; k < K; ++k) mx = std::max(mx, std::fabs(in[k]));
             const float s = mx / 127.0f;
             ctx->bscale[n] = s;
             const float inv = s > 0.0f ? 1.0f / s : 0.0f;
             int8_t* q = ctx->q8.data() + n * K;
             for (int64_t k = 0; k < K; ++k)
-                q[k] = (int8_t)std::lround(std::max(-127.0f, std::min(127.0f, out[k] * inv)));
+                q[k] = (int8_t)std::lround(std::max(-127.0f, std::min(127.0f, in[k] * inv)));
         }
     }
 
-    { Stopwatch sw(&g_t_acp);
-      std::memcpy(ctx->bo_a->host_ptr, w.a.data(), w.a.size());
-      ctx->bo_a->sync_to_device(w.a.size()); }
+    // A never changes across N-blocks, so upload each shard's slice once.
+    {
+        Stopwatch sw(&g_t_acp);
+        const size_t a_slice = part.a_elems();
+        ctx->pool.run(nsh, [&](int sh) {
+            Shard& S = *ctx->shards[sh];
+            std::memcpy(S.bo_a->host_ptr, w.a.data() + (size_t)sh * a_slice, a_slice);
+            S.bo_a->sync_to_device(a_slice);
+        });
+    }
 
-    ctx->cbuf.resize(shape.c_elems());
     float* dst_f = static_cast<float*>(dst->data);
+    bool ok = true;
 
     for (int64_t blk = 0; blk < n_blocks; ++blk) {
-        // B tile block: columns [blk*64, blk*64+64), zero padded.
-        // The stream wants B repeated once per M-tile, but with a single N-tile
-        // every repeat is byte-identical, so build one copy and replicate it.
-        Stopwatch* swb = new Stopwatch(&g_t_bpk);
-        const size_t kspan = (size_t)shape.kt() * TILE * TILE;
-        ctx->bblock.assign(kspan, 0);
-        for (int kt = 0; kt < shape.kt(); ++kt) {
-            int8_t* tile = ctx->bblock.data() + (size_t)kt * TILE * TILE;
-            const int64_t kbase = kt * TILE;
-            for (int n = 0; n < TILE; ++n) {
-                const int64_t gn = blk * TILE + n;
-                if (gn >= N) continue;
-                const int8_t* col = ctx->q8.data() + (size_t)gn * K + kbase;
-                for (int k = 0; k < TILE; ++k) tile[tile_off_b(k, n)] = col[k];
-            }
-        }
-        // Replicate straight into the device buffer; staging it in a host
-        // vector first would double this copy, and it is the largest one here.
-        int8_t* bdst = static_cast<int8_t*>(ctx->bo_b->host_ptr);
-        for (int mt = 0; mt < shape.mt(); ++mt)
-            std::memcpy(bdst + (size_t)mt * kspan, ctx->bblock.data(), kspan);
-        ctx->bo_b->sync_to_device(shape.b_elems());
-        delete swb;
-
-        // Re-arm the pipeline for this shape's kernel. The instruction stream
-        // is a few hundred bytes, so re-patching per dispatch is far cheaper
-        // than keeping a pipeline slot per kernel (there are only four).
-        if (!ctx->drv.setup_gemm_pipeline(0, kern->insts.data(), kern->insts.size(),
-                                          *ctx->bo_a, *ctx->bo_b, *ctx->bo_c, kern->cu)) {
-            return false;
-        }
-
-        uint64_t seq = 0;
-        { Stopwatch sw(&g_t_npu);
-        if (!ctx->drv.submit_gemm_async(0, *ctx->bo_a, *ctx->bo_b, *ctx->bo_c, &seq)) return false;
-        if (!ctx->drv.wait_gemm_seq(seq, 60000)) return false;
-        ctx->bo_c->sync_from_device(shape.c_elems() * sizeof(int32_t)); }
-
-        Stopwatch swo(&g_t_out);
-        const int32_t* c = static_cast<const int32_t*>(ctx->bo_c->host_ptr);
-        // dst is column-major in this layout (ne0 = M is contiguous), so walk
-        // n on the outside and m on the inside: that makes the writes
-        // sequential instead of striding by M floats per element.
         const int n_valid = (int)std::min<int64_t>(TILE, N - blk * TILE);
-        for (int n = 0; n < n_valid; ++n) {
-            const int64_t gn = blk * TILE + n;
-            const float sb = ctx->bscale[gn];
-            float* out = dst_f + gn * M;
-            for (int mt = 0; mt < shape.mt(); ++mt) {
-                const int32_t* tile = c + (size_t)mt * TILE * TILE;
-                const float* sa = w.scale.data() + mt * TILE;
-                float* o = out + mt * TILE;
-                for (int m = 0; m < TILE; ++m)
-                    o[m] = (float)tile[tile_off_c(m, n)] * sa[m] * sb;
+        const size_t kspan = (size_t)part.kt() * TILE * TILE;
+
+        Stopwatch* swd = new Stopwatch(&g_t_npu);
+        ctx->pool.run(nsh, [&](int sh) {
+            Shard& S = *ctx->shards[sh];
+            {
+                // Build one B copy, then replicate it per M-tile: with a single
+                // N-tile every repeat is byte-identical.
+                S.bblock.assign(kspan, 0);
+                for (int kt = 0; kt < part.kt(); ++kt) {
+                    int8_t* tile = S.bblock.data() + (size_t)kt * TILE * TILE;
+                    const int64_t kbase = kt * TILE;
+                    for (int n = 0; n < n_valid; ++n) {
+                        const int8_t* col = ctx->q8.data() + (size_t)(blk * TILE + n) * K + kbase;
+                        for (int k = 0; k < TILE; ++k) tile[tile_off_b(k, n)] = col[k];
+                    }
+                }
+                int8_t* bdst = static_cast<int8_t*>(S.bo_b->host_ptr);
+                for (int mt = 0; mt < part.mt(); ++mt)
+                    std::memcpy(bdst + (size_t)mt * kspan, S.bblock.data(), kspan);
+                S.bo_b->sync_to_device(part.b_elems());
+            }
+
+            if (!S.drv.setup_gemm_pipeline(0, kern->insts.data(), kern->insts.size(),
+                                           *S.bo_a, *S.bo_b, *S.bo_c, kern->cu)) { ok = false; return; }
+            uint64_t seq = 0;
+            if (!S.drv.submit_gemm_async(0, *S.bo_a, *S.bo_b, *S.bo_c, &seq)) { ok = false; return; }
+            if (!S.drv.wait_gemm_seq(seq, 60000)) { ok = false; return; }
+            S.bo_c->sync_from_device(part.c_elems() * sizeof(int32_t));
+        });
+        delete swd;
+        if (!ok) return false;
+
+        // dst is column-major here (ne0 = M contiguous), so walk n outside and
+        // m inside to keep the writes sequential.
+        Stopwatch swo(&g_t_out);
+        for (int sh = 0; sh < nsh; ++sh) {
+            const int32_t* c = static_cast<const int32_t*>(ctx->shards[sh]->bo_c->host_ptr);
+            const int64_t m_base = (int64_t)sh * Mw;
+            for (int n = 0; n < n_valid; ++n) {
+                const int64_t gn = blk * TILE + n;
+                const float sb = ctx->bscale[gn];
+                float* out = dst_f + gn * M + m_base;
+                for (int mt = 0; mt < part.mt(); ++mt) {
+                    const int32_t* tile = c + (size_t)mt * TILE * TILE;
+                    const float* sa = w.scale.data() + m_base + mt * TILE;
+                    float* o = out + mt * TILE;
+                    for (int m = 0; m < TILE; ++m)
+                        o[m] = (float)tile[tile_off_c(m, n)] * sa[m] * sb;
+                }
             }
         }
     }
@@ -357,8 +441,8 @@ static const char* xdna1_get_name(ggml_backend_t) { return "XDNA1"; }
 static void xdna1_free(ggml_backend_t backend) {
     if (xdna1_profile()) {
         const double tot = g_t_wq + g_t_aq + g_t_acp + g_t_bpk + g_t_npu + g_t_out;
-        XDNA1_LOG("profile (ms): weight-quant %.0f  act-quant %.0f  A-copy %.0f  "
-                  "B-pack %.0f  NPU %.0f  output %.0f  | total %.0f",
+        XDNA1_LOG("profile wall (ms): weight-quant %.0f  act-quant %.0f  A-upload %.0f  "
+                  "(unused %.0f)  dispatch[B-pack+NPU] %.0f  output %.0f  | total %.0f",
                   g_t_wq, g_t_aq, g_t_acp, g_t_bpk, g_t_npu, g_t_out, tot);
     }
     delete static_cast<xdna1_context*>(backend->context);
@@ -499,34 +583,45 @@ static bool xdna1_bring_up() {
     }
     if (const char* mb = getenv("XDNA1_MIN_BATCH")) ctx->min_batch = atoi(mb);
 
-    if (!ctx->drv.init("/dev/accel/accel0", 1)) { g_ctx = ctx; return false; }
+    // NPU1 has four columns. Commands serialise within a hardware context but
+    // run in parallel across contexts, so take one context per column.
+    int want = 4;
+    if (const char* s = getenv("XDNA1_CONTEXTS")) want = std::max(1, atoi(s));
 
     std::vector<std::pair<const uint8_t*, size_t>> pdis;
     for (auto& k : ctx->kernels) pdis.emplace_back(k.pdi.data(), k.pdi.size());
-    const size_t n_cu = ctx->drv.load_kernels(pdis);
-    if (n_cu != ctx->kernels.size()) {
-        XDNA1_LOG("registered %zu of %zu kernels as CUs", n_cu, ctx->kernels.size());
+
+    size_t cap_a = 0, cap_b = 0, cap_c = 0;
+    for (const auto& k : ctx->kernels) {
+        GemmShape s2{ k.M, k.K, k.N };
+        cap_a = std::max(cap_a, s2.a_elems());
+        cap_b = std::max(cap_b, s2.b_elems());
+        cap_c = std::max(cap_c, s2.c_elems() * sizeof(int32_t));
+    }
+
+    for (int i = 0; i < want; ++i) {
+        auto sh = std::make_unique<Shard>();
+        if (!sh->drv.init("/dev/accel/accel0", 1)) break;
+        if (sh->drv.load_kernels(pdis) != ctx->kernels.size()) break;
+        sh->bo_a = sh->drv.alloc_bo(cap_a, BoType::Dev);
+        sh->bo_b = sh->drv.alloc_bo(cap_b, BoType::Dev);
+        sh->bo_c = sh->drv.alloc_bo(cap_c, BoType::Dev);
+        if (!sh->bo_a || !sh->bo_b || !sh->bo_c) break;
+        ctx->shards.push_back(std::move(sh));
+    }
+    if (ctx->shards.empty()) {
+        XDNA1_LOG("could not create any hardware context");
         g_ctx = ctx;
         return false;
     }
     for (size_t i = 0; i < ctx->kernels.size(); ++i) ctx->kernels[i].cu = (int)i;
-
-    // BOs sized for the largest kernel
-    for (const auto& k : ctx->kernels) {
-        GemmShape s{ k.M, k.K, k.N };
-        ctx->cap_a = std::max(ctx->cap_a, s.a_elems());
-        ctx->cap_b = std::max(ctx->cap_b, s.b_elems());
-        ctx->cap_c = std::max(ctx->cap_c, s.c_elems() * sizeof(int32_t));
-    }
-    ctx->bo_a = ctx->drv.alloc_bo(ctx->cap_a, BoType::Dev);
-    ctx->bo_b = ctx->drv.alloc_bo(ctx->cap_b, BoType::Dev);
-    ctx->bo_c = ctx->drv.alloc_bo(ctx->cap_c, BoType::Dev);
-    if (!ctx->bo_a || !ctx->bo_b || !ctx->bo_c) { g_ctx = ctx; return false; }
+    ctx->pool.start((int)ctx->shards.size());
 
     ctx->ok = true;
-    XDNA1_LOG("ready: %zu kernels, min_batch=%d, heap a/b/c = %zu/%zu/%zu KiB",
-              ctx->kernels.size(), ctx->min_batch,
-              ctx->cap_a / 1024, ctx->cap_b / 1024, ctx->cap_c / 1024);
+    XDNA1_LOG("ready: %zu kernels across %zu hardware contexts, min_batch=%d, "
+              "per-context a/b/c = %zu/%zu/%zu KiB",
+              ctx->kernels.size(), ctx->shards.size(), ctx->min_batch,
+              cap_a / 1024, cap_b / 1024, cap_c / 1024);
     g_ctx = ctx;
     return true;
 }
