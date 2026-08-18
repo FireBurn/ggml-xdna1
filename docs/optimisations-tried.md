@@ -70,6 +70,31 @@ Replacing it with an atomic epoch that workers spin on made things **worse**:
 eight threads need for the rest of the graph, and the NPU work is not what they
 were waiting on.
 
+## 6. Found: switching compute unit between dispatches costs ~97 us
+
+Not an optimisation but a measurement, and the first thing to explain any of
+the unaccounted time. Registering the *same* kernel several times and rotating
+which CU the command selects, with identical work each dispatch:
+
+| CUs registered | same CU | rotating |
+| --: | --: | --: |
+| 2 | 378.0 us | 474.9 us |
+| 4 | 379.4 us | 461.4 us |
+| 12 | 398.2 us | 467.7 us |
+
+A switch costs ~97 us, about a quarter of a dispatch. Merely *having* 12 CUs
+registered also slows the non-switching case (378 -> 398 us).
+
+The backend uses a different kernel per GEMM shape, so it switches once per
+matmul: 315 switches per context per 128-token prefill, ~31 ms, plus ~13 ms for
+the larger CU table. Real, worth knowing, and still only a fifth of the ~211 ms
+that is unaccounted for.
+
+Avoiding it would mean one kernel for every shape, which needs host-side
+K-accumulation and padding (K values here are 256 through 12288). At ~85 us of
+fixed overhead per extra dispatch that trade looks unlikely to pay, but it has
+not been measured.
+
 ## What this means
 
 The kernel is bound by **pipeline depth, not DMA volume**. All three attempts

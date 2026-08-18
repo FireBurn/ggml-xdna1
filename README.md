@@ -189,8 +189,11 @@ faster. Details and numbers in [docs/optimisations-tried.md](docs/optimisations-
    spinning threads take cores llama.cpp needs for the rest of the graph.
 
 Reducing bytes has been measured three times and never paid; increasing overlap
-has been measured twice and never paid. **There is a 2.8x that none of it
-explains**: the fitted cost model predicts 274 ms of NPU time per 128-token
+has been measured twice and never paid. One real cost was found and quantified:
+**selecting a different compute unit between dispatches costs ~97 us**, about a
+quarter of a dispatch, and the backend switches once per matmul (~31 ms per
+prefill). That is worth knowing but is a fifth of the gap. **There is a 2.8x
+that none of it explains**: the fitted cost model predicts 274 ms of NPU time per 128-token
 prefill and the measurement is ~764 ms, with submit+wait alone 1.8x the
 prediction for the same work. Explaining why a dispatch issued from the backend
 is slower than the identical dispatch issued from `test-gemm` is the next
