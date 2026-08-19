@@ -35,7 +35,8 @@ T = 64
 MEMTILE = 448 * 1024
 
 
-def build(M, K, N, NC, outdir, verbose=True, stage_b=False, tap_b=False, nt=1):
+def build(M, K, N, NC, outdir, verbose=True, stage_b=False, tap_b=False, nt=1,
+          a_depth_l1=None, mem_depth=2, b_depth_l1=2):
     # nt > 1 is the wide accumulator: the core keeps nt C tiles live and reuses
     # each A tile across all of them, so A is streamed once per (mt, kt) instead
     # of once per (mt, nt, kt). A is 278 us of an 861 us dispatch, so this is
@@ -58,10 +59,10 @@ def build(M, K, N, NC, outdir, verbose=True, stage_b=False, tap_b=False, nt=1):
     tile_a4 = np.ndarray[(NC * T * T,), np.dtype[np.int8]]
     tile_c4 = np.ndarray[(NC * T * T,), np.dtype[np.int32]]
 
-    of_a = ObjectFifo(tile_a4, depth=2, name="in_a")
+    of_a = ObjectFifo(tile_a4, depth=mem_depth, name="in_a")
     # 64 KB of core data memory: nt C tiles at 16 KB each leave little room, so
     # a wide accumulator has to buy its C buffers from A's double buffering.
-    a_depth = 2 if nt == 1 else 1
+    a_depth = a_depth_l1 if a_depth_l1 else (2 if nt == 1 else 1)
     a_parts = of_a.cons().split([i * T * T for i in range(NC)],
                                 obj_types=[tile_a] * NC, depths=[a_depth] * NC,
                                 names=[f"a{i}" for i in range(NC)])
@@ -73,10 +74,10 @@ def build(M, K, N, NC, outdir, verbose=True, stage_b=False, tap_b=False, nt=1):
         of_b_src = ObjectFifo(col_b, depth=b_depth, name="in_b")
         # repeat_count is illegal on a shim tile, hence forward() onto the
         # MemTile first; the L1 fifo then broadcasts single tiles to the cores.
-        of_b = of_b_src.cons().forward(obj_type=tile_b, depth=2, name="in_b_l1",
+        of_b = of_b_src.cons().forward(obj_type=tile_b, depth=b_depth_l1, name="in_b_l1",
                                        repeat_count=groups)
     else:
-        of_b_src = ObjectFifo(tile_b, depth=2, name="in_b")   # broadcast to all cores
+        of_b_src = ObjectFifo(tile_b, depth=b_depth_l1, name="in_b")  # broadcast to all cores
         of_b = of_b_src
     # Depth nt, not 2: nt C tiles are held live and 64 KB of core memory cannot
     # hold another set. C out is ~1 us against ~78 us of compute per group, so
@@ -148,6 +149,12 @@ if __name__ == "__main__":
     p.add_argument("-M", type=int, default=1536); p.add_argument("-K", type=int, default=1536)
     p.add_argument("-N", type=int, default=64);   p.add_argument("-c", "--cores", type=int, default=4)
     p.add_argument("-o", "--outdir", default="./col4")
+    p.add_argument("--b-depth", type=int, default=2,
+                   help="per-core L1 depth for B")
+    p.add_argument("--a-depth", type=int, default=0,
+                   help="per-core L1 depth for A (0 = default)")
+    p.add_argument("--mem-depth", type=int, default=2,
+                   help="MemTile depth for the A stream")
     p.add_argument("--nt", type=int, default=1,
                    help="N-tiles held live per core (wide accumulator)")
     p.add_argument("--tap-b", action="store_true",
@@ -155,4 +162,5 @@ if __name__ == "__main__":
     p.add_argument("--stage-b", action="store_true",
                    help="replay B from the MemTile instead of the host sending it per group")
     a = p.parse_args()
-    build(a.M, a.K, a.N, a.cores, a.outdir, stage_b=a.stage_b, tap_b=a.tap_b, nt=a.nt)
+    build(a.M, a.K, a.N, a.cores, a.outdir, stage_b=a.stage_b, tap_b=a.tap_b, nt=a.nt,
+          a_depth_l1=(a.a_depth or None), mem_depth=a.mem_depth, b_depth_l1=a.b_depth)

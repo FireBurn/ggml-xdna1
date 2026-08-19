@@ -535,6 +535,7 @@ measurement predates the four-core kernel and the shim B replay, so it is the
 one rejected idea worth re-testing before concluding the device side is done.
 
 ## The wide accumulator, re-tested on the four-core kernel: still no
+### CORRECTION: this conclusion was wrong -- see "the wide accumulator actually wins" below
 
 A is 278 us of an 861 us dispatch because the core walks (mt, nt, kt) with
 nt = 1, so the whole of A is re-read from DDR once per 64-column block -- eight
@@ -671,3 +672,42 @@ so the first step is not to raise depths again but to find out where the
 serialisation is: the MemTile hop that splits A four ways, bank conflicts
 between the DMA's writes and the core's reads, or the `zero()` at the head of
 each output group.
+
+
+## Correction: the wide accumulator actually wins, by 24-35%
+
+The rejection above is wrong, and the way it went wrong is worth recording.
+
+It rested on a single measurement: 1808.4 us for an nt=2 dispatch against
+2 x 853.6 = 1707.2 for the equivalent pair of nt=1 dispatches, i.e. 5.9%
+slower. That agreed with the pre-existing note ("A tile reuse across N-tiles --
+21% slower"), so it was accepted and written up without re-running. It was an
+outlier. Repeated on an idle machine, the identical build measures:
+
+```
+2304x2304, same total work        768x9216, same total work
+  nt=1 x2   1723.4 1729.0 1720.2    nt=1 x2   2251.4 2243.2
+  nt=2      1340.4 1331.6 1297.6    nt=2      1655.2 1689.5
+  -> 1.31x faster                   -> 1.35x faster
+```
+
+Three runs each, tightly clustered, and the nt=1 baseline in the same runs
+matches what it measured during the rejection -- so the machine state was not
+the difference. The 1808.4 us reading simply was not reproducible, and one
+measurement that confirms a prior is exactly the one that needs repeating.
+
+Why it wins is now clear, and it follows from the additive finding above rather
+than contradicting it. Because DMA and compute do *not* overlap, bytes are a
+first-class additive cost: halving the A stream removes its transfer time
+outright. The earlier reasoning -- "half as many A bytes that do not overlap is
+worse than twice as many that do" -- assumed an overlap that was later measured
+not to exist.
+
+The core-memory constraint is real: at nt=2 the only configurations that build
+are A single-buffered (a=1, b=2) or B single-buffered (a=2, b=1). Measured,
+a=1/b=2 is the better of the two (1311 us against 1455), so single-buffering A
+costs nothing much when the DMA was never overlapping anyway.
+
+Device time is roughly 45% of a prefill, so a 1.31-1.35x device speedup is
+worth about 11% end to end -- the largest single item found since the four-core
+kernel.
