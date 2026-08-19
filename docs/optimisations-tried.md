@@ -849,3 +849,20 @@ is to rewrite those and compile from the edited MLIR rather than from IRON.
 (Note: the stale `b_plain` kernel directory now fails test-gemm. That is not a
 regression -- it predates the shim B replay and expects a replicated B stream,
 which the host no longer produces. Synthesised kernels pass at nt=1 and nt=2.)
+
+### How to force a placement, when someone picks this up
+
+The pass that assigns addresses is `aie-assign-buffer-addresses{alloc-scheme=}`,
+and `input_with_addresses.mlir` is its output -- 32 `aie.buffer` ops carrying
+`address` and `mem_bank`. `aie.mlir`, the input, has none: the buffers do not
+exist until `aie-objectFifo-stateful-transform` runs, which is why IRON has no
+way to express placement and why the only lever is the alloc-scheme string.
+
+So the experiment is to rewrite `input_with_addresses.mlir` -- putting
+`a_cons_buff_0` and `in_b_cons_buff_0` in different 16 KB banks -- and resume
+the pipeline after that pass. `aiecc` writes a repeater script on failure that
+prints the full pass pipeline, which is where the remaining stages can be read
+off. The buffers to move are 4 KB each and two banks are free of C, so a layout
+with a0/b1 in one bank and a1/b0 in the other is expressible; that separates the
+two load units on every cycle while leaving one DMA-versus-core collision per
+bank, which is the trade worth measuring.
