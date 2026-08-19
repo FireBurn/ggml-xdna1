@@ -28,6 +28,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <limits>
 #include <vector>
 #include <chrono>
 #include <condition_variable>
@@ -57,6 +59,11 @@ namespace {
 
 constexpr int TILE = XDNA1_TILE;  // 64
 
+// K granularity the template can express. The accumulation loop is software
+// pipelined four deep, so kt must be a multiple of 4; anything else silently
+// produces wrong results (kt of 5, 6, 7, 9, 10 and 11 were all measured wrong).
+constexpr int64_t XDNA1_K_ALIGN = 256;
+
 // The driver's device heap. All three operands of one dispatch live here at
 // once: A and B are M*K bytes each (B is replicated per M-tile) and C is
 // M*64*4. A kernel needing more than this cannot be used, and must not be
@@ -83,17 +90,55 @@ struct Kernel {
     bool ready = false;   // pipeline configured for the current BOs
 };
 
-struct PackedWeight {
-    std::vector<int8_t> a;      // packed per shard, so a shard's slice is contiguous
-    std::vector<float>  scale;  // per output row (length M)
-    int M = 0, K = 0;
-    int shards = 0, cores = 0;  // layout this packing was produced for
+// Cheap identity for a cached weight. The cache is keyed by data pointer, and
+// a pointer only identifies a tensor while that allocation lives: ggml is free
+// to release a tensor and hand the same address to the next one, at which point
+// the cache would serve the previous tensor's packed bytes. Model weights
+// outlive the process so this never fires during inference, but
+// test-backend-ops recycles buffers between cases and it fires constantly --
+// 42 of 365 MUL_MAT cases passed in a batch and every one of them passed when
+// run on its own. Sampling 32 words is constant time, so it is checked on every
+// hit rather than trusted.
+struct WeightId {
+    size_t   nbytes = 0;
+    int      type = -1;
+    int64_t  ne0 = 0, ne1 = 0;
+    uint64_t sample = 0;
+    bool operator==(const WeightId& o) const {
+        return nbytes == o.nbytes && type == o.type && ne0 == o.ne0 && ne1 == o.ne1
+            && sample == o.sample;
+    }
 };
 
-// How a matmul is spread over the device: `shards` hardware contexts, each
-// driving `cores` core tiles in its column. More total cores is better, and
-// four-core kernels need M/shards to be a multiple of 64*4.
-struct Split { int shards = 0, cores = 0; };
+WeightId weight_id(const void* data, size_t nbytes, int type, int64_t ne0, int64_t ne1) {
+    WeightId id;
+    id.nbytes = nbytes;
+    id.type   = type;
+    id.ne0    = ne0;
+    id.ne1    = ne1;
+    const auto* p = static_cast<const unsigned char*>(data);
+    const size_t words = id.nbytes / sizeof(uint64_t);
+    uint64_t h = 1469598103934665603ull;                 // FNV-1a offset basis
+    if (words) {
+        const size_t step = words > 32 ? words / 32 : 1;
+        for (size_t i = 0; i < words; i += step) {
+            uint64_t v;
+            std::memcpy(&v, p + i * sizeof(uint64_t), sizeof(v));
+            h = (h ^ v) * 1099511628211ull;
+        }
+    }
+    id.sample = h;
+    return id;
+}
+
+struct PackedWeight {
+    std::vector<int8_t> a;      // packed per shard, so a shard's slice is contiguous
+    std::vector<float>  scale;  // per padded output row (length shards*Mw)
+    int64_t Mw = 0, Kp = 0;     // padded shape this packing was produced for
+    int shards = 0, cores = 0;  // layout this packing was produced for
+    WeightId id;                // what was packed, so a recycled address is caught
+    uint64_t gen = 0;           // unique per packing; identifies it to a shard
+};
 
 // One hardware context. The firmware serialises commands within a context but
 // partitions spatially across them, so N contexts driven from N threads run N
@@ -108,8 +153,13 @@ struct Shard {
     std::vector<int32_t> cstage;   // C for the shard's whole M range
     // Which weight slice currently sits in bo_a, so it is not re-uploaded for
     // every N-block. Weights do not change between blocks of the same matmul.
-    const void* a_src = nullptr;
-    size_t      a_off = SIZE_MAX;
+    // Which weight slice this shard's device buffer already holds. Identified
+    // by generation rather than by w.a.data(): that is a heap pointer, and the
+    // allocator hands the same address back after a cache entry is dropped, so
+    // a repacked weight compared equal and the upload was skipped -- leaving
+    // the device computing against the previous weight's bytes.
+    uint64_t a_gen = 0;
+    size_t   a_off = SIZE_MAX;
 };
 
 // Fixed pool, so a dispatch does not pay thread creation. Shard 0 runs on the
@@ -178,7 +228,92 @@ struct xdna1_context {
     int  min_batch = 64;
     bool ok = false;
     std::mutex mtx;
+
+    // The packed weight cache holds a full INT8 copy of every offloaded
+    // weight -- one byte per parameter, against roughly half that for Q4_K_M.
+    // Left unbounded a large model simply runs the box out of memory, so
+    // admission is decided once per weight and a declined weight stays on the
+    // CPU for the life of the process. XDNA1_CACHE_MB sets a hard ceiling;
+    // otherwise entries are admitted while MemAvailable stays above the
+    // reserve, which adapts to whatever else is running.
+    // Cost-model calibration. cpu_mac_rate is what the eight-core 8945HS
+    // reaches on a Q4_K prefill; the break-even was read off the measured
+    // Gemma-4 curve (pp256 0.91x, pp512 1.15x), which brackets it between 736
+    // and 794 GMAC/s. Both are overridable because neither travels to another
+    // part or another thread count.
+    double derate = 2.8;
+    double cpu_mac_rate = 750e9;
+    bool   force = false;               // XDNA1_FORCE: offload regardless
+
+    size_t cache_budget = 0;              // 0 = follow MemAvailable instead
+    size_t cache_reserve = 2ull << 30;
+    size_t cache_used = 0;
+    std::unordered_set<const void*> admitted, declined;
+    std::mutex admit_mtx;
 };
+
+// A field of /proc/meminfo, in bytes, or 0 if it cannot be read.
+size_t meminfo(const char* want) {
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    size_t kb = 0;
+    while (f >> key) {
+        if (key == want) { f >> kb; return kb * 1024; }
+        f.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+    return 0;
+}
+
+// Decides, once per weight tensor, whether its INT8 copy may be cached.
+// Both supports_op() and mul_mat() go through here, so the scheduler never
+// hands us a matmul whose weight we would then refuse.
+bool admit_weight(xdna1_context* ctx, const void* p, size_t bytes) {
+    std::lock_guard<std::mutex> lk(ctx->admit_mtx);
+    if (ctx->admitted.count(p)) return true;
+    if (ctx->declined.count(p)) return false;
+
+    // The budget has to be a number, not a live MemAvailable reading: the
+    // scheduler asks supports_op() about every node while planning the graph,
+    // long before a single byte is packed, so a live reading would wave the
+    // whole model through and only discover the shortfall as the OOM killer.
+    // Snapshot it on the first admission -- by then the model is resident, so
+    // what is left is genuinely what the cache may take.
+    if (!ctx->cache_budget) {
+        // Two bounds, and the tighter one wins. Half of MemAvailable is the
+        // obvious one but is not sufficient on its own: a memory-mapped GGUF is
+        // page cache, which MemAvailable counts as free, so a 17 GiB model is
+        // invisible in that number and the ceiling comes out large enough to
+        // thrash it straight back out (measured: an 18.1 GiB ceiling on this
+        // 46 GiB box drove a 27B model to 40 GiB RSS and constant reclaim).
+        // A quarter of MemTotal keeps the cache from being the largest single
+        // thing in the machine regardless of what the page cache looks like.
+        const size_t avail = meminfo("MemAvailable:"), total = meminfo("MemTotal:");
+        size_t lim = avail / 2;
+        if (total && total / 4 < lim) lim = total / 4;
+        ctx->cache_budget = lim > ctx->cache_reserve ? lim - ctx->cache_reserve : 0;
+        XDNA1_LOG("weight cache ceiling %.1f GiB (min of half the %.1f GiB "
+                  "MemAvailable and a quarter of %.1f GiB MemTotal, less a %.1f GiB "
+                  "reserve; override with XDNA1_CACHE_MB)",
+                  ctx->cache_budget / 1073741824.0, avail / 1073741824.0,
+                  total / 1073741824.0, ctx->cache_reserve / 1073741824.0);
+    }
+    // Packing stages an f32 copy of the weight and an unpacked INT8 copy, so a
+    // single entry transiently costs about six times its cached size.
+    const bool ok = ctx->cache_used + bytes <= ctx->cache_budget &&
+                    bytes * 6 <= ctx->cache_budget;
+    if (!ok) {
+        // One line, not one per weight: a large model declines hundreds.
+        if (ctx->declined.empty())
+            XDNA1_LOG("weight cache full at %.1f GiB -- the weights that did not "
+                      "fit stay on the CPU (set XDNA1_CACHE_MB to change the ceiling)",
+                      ctx->cache_used / 1073741824.0);
+        ctx->declined.insert(p);
+        return false;
+    }
+    ctx->admitted.insert(p);
+    ctx->cache_used += bytes;
+    return true;
+}
 
 // Kernels are synthesised from a built-in template (see xdna1-kernel.h), so
 // there is no kernel directory, no build step per shape, and no mlir-aie at
@@ -186,9 +321,9 @@ struct xdna1_context {
 // With kernels synthesised on demand there is no shape catalogue to search:
 // a shard uses a kernel for exactly its own M. It must still fit the device
 // buffers -- see xdna1_context::cap_a.
-bool dispatch_fits(const xdna1_context* ctx, int64_t M, int64_t K) {
+bool dispatch_fits(const xdna1_context* ctx, int64_t M, int64_t K, int cores) {
     const size_t a = (size_t)M * K;                       // packed A, bytes
-    const size_t b = a;                                   // B replicated per M-tile
+    const size_t b = a / (size_t)cores;                   // B is sent once per group
     const size_t c = (size_t)M * TILE * sizeof(int32_t);
     return a <= ctx->cap_a && b <= ctx->cap_b && c <= ctx->cap_c;
 }
@@ -203,17 +338,76 @@ const Kernel* find_kernel(const xdna1_context* ctx, int64_t M, int64_t K, int co
     return nullptr;
 }
 
-Split choose_split(const xdna1_context* ctx, int64_t M, int64_t K) {
-    Split best;
-    int best_total = 0;
+static inline int64_t round_up(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
+
+// Offset, in packed elements, of tile (mt, kt) within one shard's A slice.
+// One core walks (mt, nt, kt) with nt == 1; four cores are dealt M-tiles
+// round-robin out of the MemTile, which makes the order (group, kt, core).
+static inline size_t a_tile_offset(int mt, int kt, int n_kt, int cores) {
+    const size_t tile = (size_t)TILE * TILE;
+    if (cores == 1) return ((size_t)mt * n_kt + kt) * tile;
+    const int g = mt / cores, i = mt % cores;
+    return (((size_t)g * n_kt + kt) * cores + i) * tile;
+}
+
+// A dispatch plan for one matmul shape. Both M and K are padded up to what the
+// template can express -- K to a multiple of 256 because the accumulation loop
+// is pipelined four deep, M to a multiple of 64*cores because the M-tiles are
+// dealt round-robin. Padded rows and columns are zero-filled, which for an
+// integer MAC contributes nothing, so the result is exact; the only cost is the
+// wasted work, and predicted_rate() prices that in when choosing between plans.
+struct Plan {
+    int shards = 0, cores = 0;
+    int64_t Mw = 0;      // padded rows per shard; shard s covers [s*Mw, (s+1)*Mw)
+    int64_t Kp = 0;      // padded K
+    double rate = 0.0;   // predicted useful MAC/s for the whole matmul
+    bool valid() const { return shards > 0; }
+};
+
+// Time model for one matmul, from the constants fitted to kernel
+// microbenchmarks (85.3 us fixed overhead, 19.1 GB/s shim DMA, 242 GMAC/s per
+// core tile) scaled by XDNA1_DERATE. The derate is not a fudge factor for its
+// own sake: a dispatch issued from the backend measures ~2.8x the model's
+// prediction, and that gap is documented and unexplained in
+// docs/optimisations-tried.md. Predicting raw kernel time here would make every
+// shape look like a win.
+//
+// Returned as a rate over *useful* MACs (M*K*N, not the padded shape) so plans
+// that pad heavily are penalised exactly as much as the waste costs.
+double predicted_rate(const xdna1_context* ctx, int64_t M, int64_t K, int64_t N,
+                      const Plan& p) {
+    const double bw = 19.1e9, mac_per_core = 242e9, overhead = 85.3e-6;
+    const double cu_switch = 97e-6;             // measured, once per matmul
+    const int64_t n_blocks = (N + TILE - 1) / TILE;
+
+    const double a_bytes = (double)p.Mw * p.Kp;
+    const double b_bytes = a_bytes / p.cores;   // B is sent once per core group
+    const double c_bytes = (double)p.Mw * TILE * sizeof(int32_t);
+    const double macs_blk = (double)p.Mw * p.Kp * TILE;
+
+    const double per_block = overhead + (b_bytes + c_bytes) / bw
+                           + macs_blk / (mac_per_core * p.cores);
+    // Shards run concurrently on separate hardware contexts, so the matmul
+    // takes one shard's time, not the sum.
+    const double t = ctx->derate * (cu_switch + a_bytes / bw + n_blocks * per_block);
+    return t > 0 ? (double)M * K * N / t : 0.0;
+}
+
+// Picks the fastest way to run one matmul, or an invalid plan if there is none.
+Plan choose_plan(const xdna1_context* ctx, int64_t M, int64_t K, int64_t N) {
+    Plan best;
+    const int64_t Kp = round_up(K, XDNA1_K_ALIGN);
     for (int n = (int)ctx->shards.size(); n >= 1; --n) {
-        if (M % n) continue;
-        const int64_t Mw = M / n;
         for (int c : { XDNA1_CORES_MAX, 1 }) {
-            if (!kernel_shape_supported(Mw, K, TILE, c)) continue;
-            if (!dispatch_fits(ctx, Mw, K)) continue;
-            const int total = n * c;
-            if (total > best_total) { best_total = total; best = { n, c }; }
+            const int64_t Mw = round_up((M + n - 1) / n, (int64_t)TILE * c);
+            // Every shard must own at least one real row, or it would dispatch
+            // a block of pure padding.
+            if ((int64_t)(n - 1) * Mw >= M) continue;
+            if (!kernel_shape_supported(Mw, Kp, TILE, c)) continue;
+            if (!dispatch_fits(ctx, Mw, Kp, c)) continue;
+            Plan cand{ n, c, Mw, Kp, 0.0 };
+            cand.rate = predicted_rate(ctx, M, K, N, cand);
+            if (cand.rate > best.rate) best = cand;
         }
     }
     return best;
@@ -224,7 +418,7 @@ Split choose_split(const xdna1_context* ctx, int64_t M, int64_t K) {
 // model pays this once per distinct GEMM shape.
 const Kernel* ensure_kernel(xdna1_context* ctx, int64_t M, int64_t K, int cores) {
     if (const Kernel* k = find_kernel(ctx, M, K, cores)) return k;
-    if (!kernel_shape_supported(M, K, TILE, cores) || !dispatch_fits(ctx, M, K)) return nullptr;
+    if (!kernel_shape_supported(M, K, TILE, cores) || !dispatch_fits(ctx, M, K, cores)) return nullptr;
     if (ctx->kernels.size() >= MAX_CUS) {
         XDNA1_LOG("cannot add %lldx%lld: already at the %zu compute-unit limit",
                   (long long)M, (long long)K, MAX_CUS);
@@ -252,27 +446,6 @@ const Kernel* ensure_kernel(xdna1_context* ctx, int64_t M, int64_t K, int cores)
         }
     }
     return &ctx->kernels.back();
-}
-
-// Largest number of shards this matmul can be split across.
-int shard_count(const xdna1_context* ctx, int64_t M, int64_t K) {
-    for (int n = (int)ctx->shards.size(); n > 1; --n)
-        if (M % (n * TILE) == 0 && kernel_shape_supported(M / n, K, TILE)
-            && dispatch_fits(ctx, M / n, K)) return n;
-    return 1;
-}
-
-// dst[m*K + k] = row-major f32 view of src0, dequantised
-void dequant_rows(const ggml_tensor* t, float* dst, int64_t M, int64_t K) {
-    const auto* tr = ggml_get_type_traits(t->type);
-    const char* base = static_cast<const char*>(t->data);
-    for (int64_t m = 0; m < M; ++m) {
-        const char* row = base + m * t->nb[1];
-        float* out = dst + m * K;
-        if (t->type == GGML_TYPE_F32)      std::memcpy(out, row, K * sizeof(float));
-        else if (tr && tr->to_float)       tr->to_float(row, out, K);
-        else                               std::memset(out, 0, K * sizeof(float));
-    }
 }
 
 // Row absolute maximum, and quantise a row to INT8 with one scale.
@@ -373,78 +546,166 @@ static ggml_backend_buffer_type xdna1_buft = {
 
 // -------------------------------------------------------------------- mul_mat
 
-static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
-                          const ggml_tensor* src1, ggml_tensor* dst) {
-    const int64_t K = src0->ne[0];
-    const int64_t M = src0->ne[1];
-    const int64_t N = src1->ne[1];
+// One GEMM, described so that MUL_MAT and the per-expert GEMMs of MUL_MAT_ID
+// share the entire dispatch pipeline. The two differ only in where a column of
+// B comes from and where its results go, so those are the only parts that are
+// indirected; everything else -- planning, packing, double buffering, the
+// shard fan-out -- is common. Plain function pointers rather than std::function
+// because col() and out() are called once per column per block.
+struct GemmJob {
+    const ggml_tensor* wsrc = nullptr;   // weight tensor, for type and row stride
+    const void*        wdata = nullptr;  // first weight row (expert slice for _ID)
+    const ggml_tensor* bsrc = nullptr;   // activation tensor, for type and strides
+    ggml_tensor*       dst = nullptr;
+    int64_t M = 0, K = 0, N = 0;
+    int64_t plan_N = 0;                  // batch size the plan is chosen for
+    const int32_t* rows = nullptr;       // MUL_MAT_ID: (slot, token) pairs, 2 per column
+    // Cache-budget accounting. MUL_MAT_ID charges the whole expert set against
+    // src0 once, rather than each expert slice separately -- supports_op()
+    // admits it as a set, and charging again per expert would double-count.
+    const void* admit_key = nullptr;
+    size_t admit_bytes = 0;
+    const void* (*col)(const GemmJob&, int64_t) = nullptr;
+    float*      (*out)(const GemmJob&, int64_t) = nullptr;
+};
 
-    const Split sp = choose_split(ctx, M, K);
-    if (!sp.shards) return false;
-    const int nsh = sp.shards;
-    const int64_t Mw = M / nsh;                      // rows per shard
-    const Kernel* kern = ensure_kernel(ctx, Mw, K, sp.cores);
+static const void* job_col_dense(const GemmJob& j, int64_t n) {
+    return static_cast<const char*>(j.bsrc->data) + n * j.bsrc->nb[1];
+}
+static float* job_out_dense(const GemmJob& j, int64_t n) {
+    return static_cast<float*>(j.dst->data) + n * j.M;
+}
+// MUL_MAT_ID: column n of this expert's batch is slot rows[2n] of token
+// rows[2n+1]. b has one row per slot only when it is not broadcast, hence the
+// modulo; the CPU path does the same.
+static const void* job_col_id(const GemmJob& j, int64_t n) {
+    const int64_t slot = j.rows[2 * n], tok = j.rows[2 * n + 1];
+    return static_cast<const char*>(j.bsrc->data)
+         + (slot % j.bsrc->ne[1]) * j.bsrc->nb[1] + tok * j.bsrc->nb[2];
+}
+static float* job_out_id(const GemmJob& j, int64_t n) {
+    const int64_t slot = j.rows[2 * n], tok = j.rows[2 * n + 1];
+    return reinterpret_cast<float*>(static_cast<char*>(j.dst->data)
+         + slot * j.dst->nb[1] + tok * j.dst->nb[2]);
+}
+
+static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
+    const ggml_tensor* src0 = job.wsrc;
+    const ggml_tensor* src1 = job.bsrc;
+    const int64_t K = job.K, M = job.M, N = job.N;
+    if (N <= 0) return true;
+
+    // The plan is chosen for plan_N, not N: MUL_MAT_ID runs one GEMM per
+    // expert and the routing gives each a different batch size, so planning on
+    // the actual N would pick a different layout per expert and repack the
+    // weight every time it is used.
+    const Plan pl = choose_plan(ctx, M, K, job.plan_N);
+    if (!pl.valid()) return false;
+    const int nsh = pl.shards;
+    const int64_t Mw = pl.Mw, Kp = pl.Kp;
+    const Kernel* kern = ensure_kernel(ctx, Mw, Kp, pl.cores);
     if (!kern) return false;
     if (xdna1_profile()) {
         static std::unordered_map<uint64_t,int> seen;
         const uint64_t key = ((uint64_t)M << 32) | (uint32_t)K;
         if (!seen[key]++)
-            XDNA1_LOG("split %5lldx%-5lld -> %d shards x %d cores (%d tiles), Mw=%lld",
-                      (long long)M, (long long)K, sp.shards, sp.cores,
-                      sp.shards * sp.cores, (long long)Mw);
+            XDNA1_LOG("plan %6lldx%-6lld N=%-5lld -> %d shards x %d cores (%2d tiles), "
+                      "Mw=%lld Kp=%lld, %.0f GMAC/s predicted",
+                      (long long)M, (long long)K, (long long)N, pl.shards, pl.cores,
+                      pl.shards * pl.cores, (long long)Mw, (long long)Kp, pl.rate / 1e9);
     }
-    const int64_t Mk = Mw, chunks = 1;
 
-    GemmShape full{ (int)M,  (int)K, TILE };         // packing layout for the weight
-    GemmShape part{ (int)Mk, (int)K, TILE };         // what one dispatch covers
-    if (!full.valid() || !part.valid()) return false;
+    GemmShape part{ (int)Mw, (int)Kp, TILE };        // what one dispatch covers
+    if (!part.valid()) return false;
+    const int n_kt = part.kt();
+    const size_t a_slice = part.a_elems();
 
     // --- weights: dequantise, per-row INT8 quantise, pack. Cached by pointer.
-    auto it = ctx->wcache.find(src0->data);
+    const WeightId wid = weight_id(job.wdata, (size_t)M * src0->nb[1], (int)src0->type, K, M);
+    auto it = ctx->wcache.find(job.wdata);
+    if (it != ctx->wcache.end() && !(it->second.id == wid)) {
+        ctx->wcache.erase(it);            // address reused by a different tensor
+        it = ctx->wcache.end();
+    }
     if (it == ctx->wcache.end()) {
+        if (!admit_weight(ctx, job.admit_key ? job.admit_key : job.wdata,
+                      job.admit_bytes ? job.admit_bytes : (size_t)nsh * Mw * Kp))
+            return false;
         Stopwatch sw(&g_t_wq);
         PackedWeight w;
-        w.M = (int)M; w.K = (int)K;
-        w.scale.resize(M);
-        ctx->f32.resize((size_t)M * K);
-        dequant_rows(src0, ctx->f32.data(), M, K);
+        static uint64_t next_gen = 1;
+        w.Mw = Mw; w.Kp = Kp; w.shards = nsh; w.cores = pl.cores; w.id = wid;
+        w.gen = next_gen++;
+        w.scale.assign((size_t)nsh * Mw, 0.0f);
+        w.a.assign((size_t)nsh * a_slice, 0);
 
-        std::vector<int8_t> rows((size_t)M * K);
-        for (int64_t m = 0; m < M; ++m) {
-            const float* r = ctx->f32.data() + m * K;
-            const float mx = row_absmax(r, K);
-            const float s = mx / 127.0f;
-            w.scale[m] = s;
-            quantize_row(r, rows.data() + m * K, K, s > 0.0f ? 1.0f / s : 0.0f);
-        }
-        // Packed per shard, so a shard's slice stays contiguous whichever stream
-        // order the kernel wants: one core is M-tile major, four cores deal
-        // M-tiles round-robin across the column.
-        w.shards = nsh; w.cores = sp.cores;
-        w.a.resize(full.a_elems());
-        {
-            const size_t a_slice = part.a_elems();
-            for (int sh = 0; sh < nsh; ++sh)
-                pack_a(rows.data() + (size_t)sh * Mw * K,
-                       w.a.data() + (size_t)sh * a_slice, part, sp.cores);
-        }
-        it = ctx->wcache.emplace(src0->data, std::move(w)).first;
+        // One pass per 64-row tile: dequantise, quantise and pack the block
+        // while it is still in cache, instead of materialising an M*K f32 copy
+        // and an M*K int8 copy of the whole weight first. For Qwen3.8's
+        // 17408x5120 that staging was 356 MB and 85 MB; it is now 64*Kp of
+        // each, per thread, and the tiles fan out across the shard pool.
+        const int64_t n_mt = (int64_t)nsh * Mw / TILE;
+        const int nthreads = (int)ctx->shards.size();
+        const auto* tr = ggml_get_type_traits(src0->type);
+        const char* wbase = static_cast<const char*>(job.wdata);
+        const bool w_f32 = src0->type == GGML_TYPE_F32;
+        std::vector<std::vector<float>>  fbuf(nthreads);
+        std::vector<std::vector<int8_t>> qbuf(nthreads);
+        ctx->pool.run(nthreads, [&](int t) {
+            auto& f = fbuf[t]; auto& q = qbuf[t];
+            f.resize((size_t)TILE * Kp); q.resize((size_t)TILE * Kp);
+            for (int64_t g = t; g < n_mt; g += nthreads) {
+                const int sh  = (int)(g / (Mw / TILE));
+                const int mt  = (int)(g % (Mw / TILE));
+                for (int m = 0; m < TILE; ++m) {
+                    const int64_t gm = g * TILE + m;   // logical weight row
+                    float* fr = f.data() + (size_t)m * Kp;
+                    int8_t* qr = q.data() + (size_t)m * Kp;
+                    if (gm >= M) {                     // pad row: contributes nothing
+                        std::memset(qr, 0, Kp);
+                        w.scale[gm] = 0.0f;
+                        continue;
+                    }
+                    const char* row = wbase + gm * src0->nb[1];
+                    if (w_f32)                    std::memcpy(fr, row, K * sizeof(float));
+                    else if (tr && tr->to_float)  tr->to_float(row, fr, K);
+                    else                          std::memset(fr, 0, K * sizeof(float));
+                    const float mx = row_absmax(fr, K);
+                    const float sc = mx / 127.0f;
+                    w.scale[gm] = sc;
+                    quantize_row(fr, qr, K, sc > 0.0f ? 1.0f / sc : 0.0f);
+                    if (Kp > K) std::memset(qr + K, 0, Kp - K);   // pad columns
+                }
+                int8_t* dst_sh = w.a.data() + (size_t)sh * a_slice;
+                for (int kt = 0; kt < n_kt; ++kt) {
+                    int8_t* tile = dst_sh + a_tile_offset(mt, kt, n_kt, pl.cores);
+                    for (int m = 0; m < TILE; ++m) {
+                        const int8_t* src = q.data() + (size_t)m * Kp + (size_t)kt * TILE;
+                        for (int k = 0; k < TILE; ++k) tile[tile_off_a(m, k)] = src[k];
+                    }
+                }
+            }
+        });
+        it = ctx->wcache.emplace(job.wdata, std::move(w)).first;
     }
     const PackedWeight& w = it->second;
-    if (w.shards != nsh || w.cores != sp.cores) return false;   // layout must match
+    // The packing is specific to a plan, and the plan depends on N. A second
+    // matmul against the same weight with a different batch size would want a
+    // different layout, so keep the packing and reject the mismatch rather than
+    // repack; supports_op() then sends that call to the CPU.
+    if (w.shards != nsh || w.cores != pl.cores || w.Mw != Mw || w.Kp != Kp) return false;
 
     // --- activations: per-column INT8 quantise (a column of B is a row of src1)
     const int64_t n_blocks = (N + TILE - 1) / TILE;
     if (src1->type != GGML_TYPE_F32) ctx->f32.resize((size_t)N * K);
-    ctx->q8.resize((size_t)N * K);
+    ctx->q8.resize((size_t)N * Kp);
     ctx->bscale.assign(N, 0.0f);
     {
         Stopwatch sw(&g_t_aq);
         const auto* tr = ggml_get_type_traits(src1->type);
         const bool is_f32 = src1->type == GGML_TYPE_F32;
-        const char* base = static_cast<const char*>(src1->data);
         for (int64_t n = 0; n < N; ++n) {
-            const char* row = base + n * src1->nb[1];
+            const char* row = static_cast<const char*>(job.col(job, n));
             // For an f32 source, read the row in place: copying it into a
             // scratch buffer first is a full N*K memcpy for nothing.
             const float* in;
@@ -460,12 +721,13 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
             const float mx = row_absmax(in, K);
             const float s = mx / 127.0f;
             ctx->bscale[n] = s;
-            quantize_row(in, ctx->q8.data() + n * K, K, s > 0.0f ? 1.0f / s : 0.0f);
+            int8_t* q = ctx->q8.data() + n * Kp;
+            quantize_row(in, q, K, s > 0.0f ? 1.0f / s : 0.0f);
+            if (Kp > K) std::memset(q + K, 0, Kp - K);   // pad columns
         }
     }
 
 
-    float* dst_f = static_cast<float*>(dst->data);
     bool ok = true;
 
     // Pack one B block for the given N-block into ctx->bblock[slot].
@@ -474,17 +736,16 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
     // thread while the other threads wait.
     auto pack_block = [&](int64_t blk, int slot) {
         Stopwatch sw(&g_t_bpk);
-        const size_t kspan = (size_t)part.kt() * TILE * TILE;
+        const size_t kspan = (size_t)n_kt * TILE * TILE;
         const int n_valid = (int)std::min<int64_t>(TILE, N - blk * TILE);
         auto& bb = ctx->bblock[slot];
         bb.assign(kspan, 0);
-        const int n_kt = part.kt();
         ctx->pool.run(nsh, [&](int t) {
             for (int kt = t; kt < n_kt; kt += nsh) {
                 int8_t* tile = bb.data() + (size_t)kt * TILE * TILE;
                 const int64_t kbase = kt * TILE;
                 for (int n = 0; n < n_valid; ++n) {
-                    const int8_t* col = ctx->q8.data() + (size_t)(blk * TILE + n) * K + kbase;
+                    const int8_t* col = ctx->q8.data() + (size_t)(blk * TILE + n) * Kp + kbase;
                     for (int k = 0; k < TILE; ++k) tile[tile_off_b(k, n)] = col[k];
                 }
             }
@@ -498,7 +759,7 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
     auto upload = [&](int slot) {
         ctx->pool.run(nsh, [&](int sh) {
             Shard& S = *ctx->shards[sh];
-            const size_t kspan = (size_t)part.kt() * TILE * TILE;
+            const size_t kspan = (size_t)n_kt * TILE * TILE;
             {
                 Stopwatch* tb = (sh == 0) ? new Stopwatch(&g_t_bup) : nullptr;
                 int8_t* bdst = static_cast<int8_t*>(S.bo_b[slot]->host_ptr);
@@ -508,13 +769,13 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
                 S.bo_b[slot]->sync_to_device(kern->b_elems);
                 delete tb;
             }
-            const size_t a_chunk = part.a_elems();
+            const size_t a_chunk = a_slice;
             const size_t a_off = (size_t)sh * a_chunk;
-            if (S.a_src != w.a.data() || S.a_off != a_off) {
+            if (S.a_gen != w.gen || S.a_off != a_off) {
                 Stopwatch* ta = (sh == 0) ? new Stopwatch(&g_t_aup) : nullptr;
                 std::memcpy(S.bo_a->host_ptr, w.a.data() + a_off, a_chunk);
                 S.bo_a->sync_to_device(a_chunk);
-                S.a_src = w.a.data();
+                S.a_gen = w.gen;
                 S.a_off = a_off;
                 delete ta;
             }
@@ -545,19 +806,22 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
     auto scale_out = [&](int64_t blk) {
         Stopwatch sw(&g_t_out);
         const int n_valid = (int)std::min<int64_t>(TILE, N - blk * TILE);
-        const int mt_shard = (int)(Mw / TILE);
         ctx->pool.run(nsh, [&](int sh) {
             const int32_t* c = ctx->shards[sh]->cstage.data();
             const int64_t m_base = (int64_t)sh * Mw;
+            // The last shard's tail is padding, and dst has no room for it.
+            const int64_t rows = std::min<int64_t>(Mw, M - m_base);
+            if (rows <= 0) return;
             for (int n = 0; n < n_valid; ++n) {
                 const int64_t gn = blk * TILE + n;
                 const float sb = ctx->bscale[gn];
-                float* out = dst_f + gn * M + m_base;
-                for (int mt = 0; mt < mt_shard; ++mt) {
+                float* out = job.out(job, gn) + m_base;
+                for (int64_t mt = 0; mt * TILE < rows; ++mt) {
                     const int32_t* tile = c + (size_t)mt * TILE * TILE;
                     const float* sa = w.scale.data() + m_base + mt * TILE;
                     float* o = out + mt * TILE;
-                    for (int m = 0; m < TILE; ++m)
+                    const int lim = (int)std::min<int64_t>(TILE, rows - mt * TILE);
+                    for (int m = 0; m < lim; ++m)
                         o[m] = (float)tile[tile_off_c(m, n)] * sa[m] * sb;
                 }
             }
@@ -579,6 +843,64 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
         if (blk + 1 < n_blocks) submit(slot ^ 1);
         scale_out(blk);
         if (!ok) return false;
+    }
+    return true;
+}
+
+static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
+                          const ggml_tensor* src1, ggml_tensor* dst) {
+    GemmJob j;
+    j.wsrc = src0; j.wdata = src0->data; j.bsrc = src1; j.dst = dst;
+    j.K = src0->ne[0]; j.M = src0->ne[1]; j.N = src1->ne[1]; j.plan_N = j.N;
+    j.col = job_col_dense; j.out = job_out_dense;
+    return xdna1_gemm(ctx, j);
+}
+
+// MUL_MAT_ID: src0 is one weight matrix per expert, src2 routes each token to
+// n_expert_used of them. Grouping the routed columns by expert turns it into
+// one ordinary GEMM per expert -- the same shape every time, so each expert's
+// weight is packed once and cached like any other.
+static bool xdna1_mul_mat_id(xdna1_context* ctx, ggml_tensor* dst) {
+    const ggml_tensor* src0 = dst->src[0];
+    const ggml_tensor* src1 = dst->src[1];
+    const ggml_tensor* ids  = dst->src[2];
+
+    const int64_t n_expert = src0->ne[2];
+    const int64_t n_used   = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+
+    // Bucket (slot, token) by expert. Two int32s per entry, so the buckets can
+    // be handed to job_col_id/job_out_id as a flat array.
+    std::vector<std::vector<int32_t>> bucket((size_t)n_expert);
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        const char* row = static_cast<const char*>(ids->data) + t * ids->nb[1];
+        for (int64_t s = 0; s < n_used; ++s) {
+            int32_t e;
+            std::memcpy(&e, row + s * ids->nb[0], sizeof(e));
+            if (e < 0 || e >= n_expert) return false;
+            bucket[e].push_back((int32_t)s);
+            bucket[e].push_back((int32_t)t);
+        }
+    }
+
+    // Plan every expert for the same batch size -- the mean assignment count --
+    // so all of them share one packed layout and one compute unit.
+    const int64_t plan_N = std::max<int64_t>(1, n_used * n_tokens / n_expert);
+
+    for (int64_t e = 0; e < n_expert; ++e) {
+        if (bucket[e].empty()) continue;
+        GemmJob j;
+        j.wsrc = src0;
+        j.wdata = static_cast<const char*>(src0->data) + e * src0->nb[2];
+        j.bsrc = src1; j.dst = dst;
+        j.K = src0->ne[0]; j.M = src0->ne[1];
+        j.N = (int64_t)bucket[e].size() / 2;
+        j.plan_N = plan_N;
+        j.rows = bucket[e].data();
+        j.admit_key = src0->data;
+        j.admit_bytes = (size_t)n_expert * src0->ne[0] * src0->ne[1];
+        j.col = job_col_id; j.out = job_out_id;
+        if (!xdna1_gemm(ctx, j)) return false;
     }
     return true;
 }
@@ -619,6 +941,21 @@ static enum ggml_status xdna1_graph_compute(ggml_backend_t backend, ggml_cgraph*
                 continue;
             default:
                 break;
+        }
+        switch (node->op) {
+            case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
+                continue;      // no work; the data is already where it belongs
+            default: break;
+        }
+        if (node->op == GGML_OP_MUL_MAT_ID) {
+            if (!xdna1_mul_mat_id(ctx, node)) {
+                XDNA1_LOG("mul_mat_id failed for %lldx%lld x %lld experts",
+                          (long long)node->src[0]->ne[1], (long long)node->src[0]->ne[0],
+                          (long long)node->src[0]->ne[2]);
+                return GGML_STATUS_FAILED;
+            }
+            continue;
         }
         if (node->op != GGML_OP_MUL_MAT) {
             // supports_op() only ever accepts MUL_MAT, so reaching here means
@@ -669,21 +1006,73 @@ static void xdna1_dev_memory(ggml_backend_dev_t, size_t* free_, size_t* total) {
 static enum ggml_backend_dev_type xdna1_dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_ACCEL; }
 
 static bool xdna1_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
-    if (!op || op->op != GGML_OP_MUL_MAT) return false;
+    if (!op) return false;
+    // Leaves and pure view ops carry no work. Every upstream backend answers
+    // true for these, and test-backend-ops asks about every tensor in the
+    // context rather than just the op under test -- answering false made it
+    // report each case as unsupported and run nothing at all.
+    switch (op->op) {
+        case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
+            return true;
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID:
+            break;
+        default:
+            return false;
+    }
     const ggml_tensor* a = op->src[0];
     const ggml_tensor* b = op->src[1];
     if (!a || !b) return false;
     if (op->type != GGML_TYPE_F32) return false;
-    if (a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) return false;
-    if (a->ne[0] % TILE || a->ne[1] % TILE) return false;
-    if (!ggml_is_contiguous(b)) return false;
 
     auto* ctx = static_cast<xdna1_context*>(dev->context);
     if (!ctx || !ctx->ok) return false;
-    if (b->ne[1] < ctx->min_batch) return false;   // decode stays on the CPU
-    // A kernel need only cover a divisor of the per-shard M; the shard chunks.
-    const int64_t M = a->ne[1], K = a->ne[0];
-    return choose_split(ctx, M, K).shards != 0;
+
+    int64_t M = a->ne[1], K = a->ne[0], N;
+    if (op->op == GGML_OP_MUL_MAT_ID) {
+        const ggml_tensor* ids = op->src[2];
+        if (!ids || ids->type != GGML_TYPE_I32) return false;
+        if (a->ne[3] != 1 || b->ne[3] != 1) return false;
+        if (!ggml_is_contiguous(b)) return false;
+        // Every expert is planned for the mean number of routed columns, and
+        // that is the batch size the gate has to judge -- not the token count.
+        N = std::max<int64_t>(1, ids->ne[0] * ids->ne[1] / a->ne[2]);
+    } else {
+        if (a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) return false;
+        if (!ggml_is_contiguous(b)) return false;
+        N = b->ne[1];
+    }
+    if (N < ctx->min_batch) return false;          // decode stays on the CPU
+
+    // M and K no longer have to be multiples of 64: choose_plan() pads both.
+    const Plan pl = choose_plan(ctx, M, K, N);
+    if (!pl.valid()) return false;
+
+    // Offloading a shape the device runs slower than the CPU is a regression,
+    // not a fallback, and nothing downstream will catch it -- llama-bench
+    // reports throughput, never which backend won. SmolLM2-135M was 0.83x for
+    // exactly this reason: one small shape was eligible and cost more in round
+    // trips than it saved. Compare predicted rates and decline the losers.
+    if (!ctx->force && pl.rate < ctx->cpu_mac_rate) {
+        if (xdna1_profile()) {
+            static std::unordered_map<uint64_t,int> seen;
+            const uint64_t key = ((uint64_t)M << 32) | (uint32_t)K;
+            if (!seen[key]++)
+                XDNA1_LOG("declining %6lldx%-6lld N=%-5lld: %.0f GMAC/s predicted, "
+                          "below the %.0f GMAC/s CPU reference",
+                          (long long)M, (long long)K, (long long)N,
+                          pl.rate / 1e9, ctx->cpu_mac_rate / 1e9);
+        }
+        return false;
+    }
+    const size_t per_expert = (size_t)pl.shards * pl.Mw * pl.Kp;
+    if (op->op == GGML_OP_MUL_MAT_ID) {
+        // The cache will end up holding every expert, so admit or decline them
+        // as a set -- taking half of a MoE layer is the worst of both.
+        return admit_weight(ctx, a->data, per_expert * (size_t)a->ne[2]);
+    }
+    return admit_weight(ctx, a->data, per_expert);
 }
 
 static bool xdna1_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
@@ -730,6 +1119,11 @@ static bool xdna1_bring_up() {
     auto* ctx = new xdna1_context();
 
     if (const char* mb = getenv("XDNA1_MIN_BATCH")) ctx->min_batch = atoi(mb);
+    if (const char* cb = getenv("XDNA1_CACHE_MB")) ctx->cache_budget = (size_t)atoll(cb) << 20;
+    if (const char* d  = getenv("XDNA1_DERATE"))    ctx->derate = atof(d);
+    if (const char* cg = getenv("XDNA1_CPU_GMACS")) ctx->cpu_mac_rate = atof(cg) * 1e9;
+    if (getenv("XDNA1_FORCE"))                      ctx->force = true;
+    if (const char* cr = getenv("XDNA1_CACHE_RESERVE_MB")) ctx->cache_reserve = (size_t)atoll(cr) << 20;
 
     // NPU1 has four columns. Commands serialise within a hardware context but
     // run in parallel across contexts, so take one context per column.
@@ -739,7 +1133,7 @@ static bool xdna1_bring_up() {
     // Sized for the largest dispatch the heap allows, since shapes are not
     // known until the model runs.
     // Two B buffers plus A and C must fit one 64 MB device heap.
-    const size_t cap_a = 20ull << 20, cap_b = 14ull << 20, cap_c = 8ull << 20;
+    const size_t cap_a = 26ull << 20, cap_b = 12ull << 20, cap_c = 4ull << 20;
     ctx->cap_a = cap_a; ctx->cap_b = cap_b; ctx->cap_c = cap_c;
 
     for (int i = 0; i < want; ++i) {

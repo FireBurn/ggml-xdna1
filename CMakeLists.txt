@@ -29,6 +29,10 @@ find_package(Threads REQUIRED)
 add_library(xdna1-core STATIC src/xdna1-driver.cpp src/xdna1-tiling.cpp src/xdna1-kernel.cpp)
 target_include_directories(xdna1-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(xdna1-core PUBLIC Threads::Threads)
+# Linked into the plugin, so it needs the same visibility or its symbols leak
+# out of the shared object regardless of the preset on ggml-xdna1.
+set_target_properties(xdna1-core PROPERTIES
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 add_executable(test-gemm tests/test-gemm.cpp)
 target_link_libraries(test-gemm PRIVATE xdna1-core)
@@ -48,9 +52,17 @@ find_path(GGML_IMPL_INCLUDE_DIR ggml-backend-impl.h
 if(GGML_INCLUDE_DIR AND GGML_IMPL_INCLUDE_DIR)
     message(STATUS "ggml headers: ${GGML_INCLUDE_DIR} (+ impl ${GGML_IMPL_INCLUDE_DIR})")
     add_library(ggml-xdna1 SHARED src/ggml-xdna1.cpp)
+    # Only the three ggml_backend_xdna1_* entry points are part of the plugin's
+    # contract; without this the driver and tiling internals are all exported.
+    set_target_properties(ggml-xdna1 PROPERTIES
+        CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
     target_include_directories(ggml-xdna1 PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include ${GGML_INCLUDE_DIR} ${GGML_IMPL_INCLUDE_DIR})
     target_link_libraries(ggml-xdna1 PRIVATE xdna1-core)
+    # GGML_BACKEND_API only carries visibility("default") when GGML_BACKEND_SHARED is
+    # defined, so without this the hidden preset above would hide the plugin's
+    # own entry points too.
+    target_compile_definitions(ggml-xdna1 PRIVATE GGML_BACKEND_SHARED GGML_BACKEND_BUILD)
     set_target_properties(ggml-xdna1 PROPERTIES PREFIX "lib" SUFFIX ".so")
     install(TARGETS ggml-xdna1 LIBRARY DESTINATION lib)
 else()
