@@ -64,7 +64,9 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> pdi, ins;
     if (dir == "-") {
         KernelBlob blob;
-        if (!synthesise_kernel(s.M, s.K, s.N, blob, cores)) {
+        // nt follows from N: the wide-accumulator kernel covers 64*nt columns
+        // per dispatch.
+        if (!synthesise_kernel(s.M, s.K, s.N, blob, cores, s.nt())) {
             fprintf(stderr, "shape not supported by the template "
                             "(K must be a multiple of 256)\n");
             return 2;
@@ -77,7 +79,7 @@ int main(int argc, char** argv) {
     }
     if (!drv.load_pdi(pdi.data(), pdi.size())) return 1;
 
-    auto bo_a = drv.alloc_bo(s.a_elems(), BoType::Dev);
+    auto bo_a = drv.alloc_bo(a_stream_elems(s, cores), BoType::Dev);
     // b_elems.txt records the B stream length: kernels that stage B in the
     // MemTile need only one copy of the K column, not one per M-tile.
     size_t b_len = b_stream_elems(s, cores);
@@ -127,7 +129,7 @@ int main(int argc, char** argv) {
     auto t1 = std::chrono::high_resolution_clock::now();
     const double us   = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
     const double macs = (double)s.M * s.K * s.N;
-    const double bytes = (double)(s.a_elems() + b_len + s.c_elems() * 4);
+    const double bytes = (double)(a_stream_elems(s, cores) + b_len + s.c_elems() * 4);
     printf("      %.1f us/dispatch | %.2f MMAC | %.1f GMAC/s | %.2f GB/s DMA\n",
            us, macs / 1e6, macs / us / 1e3, bytes / us / 1e3);
     return 0;
