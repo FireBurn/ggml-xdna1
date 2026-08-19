@@ -17,12 +17,13 @@ machine it was measured on. Nothing here is estimated.
 | Multi-kernel registration, one CU per GEMM shape | working |
 | Work split across all four NPU columns | working, 4.05x |
 | GGML backend plugin (`libggml-xdna1.so`) | working, correct |
-| Prefill speed vs llama.cpp's CPU backend | **~0.5x -- slower** |
+| Prefill speed vs llama.cpp's CPU backend | 0.61x (pp128) to 0.83x (pp512+) |
 
 **Gemma-4-E2B runs end to end on the NPU and produces output token-for-token
-identical to the CPU backend at `--temp 0`. It is about half the speed.** If
-you want throughput today, use the CPU backend. What is here is a correct
-foundation with the remaining gap measured and attributed.
+identical to the CPU backend at `--temp 0`, at 0.61x to 0.83x of CPU prefill
+depending on prompt length.** It is a correct foundation that is still slower
+than the CPU, with the remaining gap measured and attributed rather than
+guessed at.
 
 ## Results
 
@@ -33,11 +34,16 @@ XDNA1_KERNELS=./kernels-g4 GGML_BACKEND_PATH=./build/lib/libggml-xdna1.so \
   llama-bench -m gemma-4-E2B-it-Q4_K_M.gguf -p 128 -n 0 -t 8 -r 2
 ```
 
-| backend | pp128 | pp256 |
-| :-- | --: | --: |
-| CPU (8 threads) | 240.8 t/s | 248.0 t/s |
-| XDNA1 (4 contexts) | 133.5 t/s | |
-| XDNA1 with `XDNA1_NO_CLFLUSH=1` | 147.1 t/s | 175.1 t/s |
+| prompt | CPU (8 threads) | XDNA1 | ratio |
+| --: | --: | --: | --: |
+| pp128 | 240.8 t/s | 147.1 t/s | 0.61x |
+| pp256 | 248.0 t/s | 175.1 t/s | 0.71x |
+| pp512 | 236.4 t/s | 196.6 t/s | 0.83x |
+| pp1024 | 232.4 t/s | 192.0 t/s | 0.83x |
+
+NPU figures use `XDNA1_NO_CLFLUSH=1`; without it pp128 is 133.5 t/s. The ratio
+improves with prompt length because the block loop is software-pipelined and a
+short prefill has few blocks to overlap, then plateaus around 0.83x.
 
 `XDNA1_NO_CLFLUSH=1` skips a manual `clflush` that duplicates the driver's own
 `SYNC_BO` cache maintenance. It is worth 15% and has passed every correctness
