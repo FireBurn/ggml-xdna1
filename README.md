@@ -29,6 +29,74 @@ it at realistic prompt lengths** -- 1.15x on Gemma-4 and 1.32x on Gemma-2 at
 pp512. Short prompts are still slower, because the block loop is
 software-pipelined and there is little to overlap.
 
+## Running a model
+
+Two things are needed beyond the shared object itself, and both are easy to miss
+because failing to do them looks like the backend simply not existing.
+
+**Raise `RLIMIT_MEMLOCK`.** The driver pins the 64 MB device heap, so with the
+usual 8 MB limit every allocation fails with `mmap DEV_HEAP: Resource
+temporarily unavailable` -- which survives a driver rebind and logs nothing, so
+it reads as broken hardware. Check with `ulimit -l`; see Known issues.
+
+**Pass `--device XDNA1 -ngl 0`** to anything except `llama-bench`. Out-of-tree
+backends are only loaded by `ggml_backend_load_all()`, and `llama-bench` is the
+only tool that calls it unconditionally -- for `llama-cli` and `llama-server`
+the call is reached through device-list parsing, so without `--device` the
+plugin is never opened and everything silently runs on the CPU at full CPU
+speed. `-ngl 0` keeps the weights in system memory: this is an accelerator that
+supplements the CPU, not an offload target, and it advertises only its 64 MB
+device heap, so asking llama.cpp to place layers on it makes model loading fail.
+
+```bash
+export GGML_BACKEND_PATH=/path/to/libggml-xdna1.so
+```
+
+### Benchmark
+
+```bash
+llama-bench -m gemma-2-2b-it-Q4_K_M.gguf -p 512 -n 0 -r 3 -t 8
+```
+
+No `--device` needed. Measure on an idle machine -- every comparison in this
+file was invalidated once by benchmarking through a package build, where the
+CPU baseline itself had halved.
+
+### One-shot generation
+
+```bash
+llama-cli -m gemma-2-2b-it-Q4_K_M.gguf --device XDNA1 -ngl 0 \
+    -f prompt.txt -n 128 --temp 0 -c 4096 -t 8 -st
+```
+
+### Server
+
+```bash
+llama-server -m gemma-2-2b-it-Q4_K_M.gguf --device XDNA1 -ngl 0 \
+    --host 127.0.0.1 --port 8080 -c 4096 -t 8
+```
+
+Verified working: a 522-token prompt served at 370 t/s against 286 t/s with the
+backend absent. The first request is slower (269 t/s) because each weight is
+quantised and packed on first use; that cost is paid once per process.
+
+```bash
+curl -s http://127.0.0.1:8080/completion -H 'Content-Type: application/json' \
+  -d '{"prompt":"...","n_predict":64,"temperature":0}' | jq .timings
+```
+
+Confirm it is actually being used -- `[xdna1] ready:` on stderr at startup, and
+`XDNA1_PROFILE=1` for a per-shape breakdown of what was offloaded and what was
+declined. A silent absence of those lines means the plugin was never loaded, and
+throughput will look like a normal CPU run rather than an error.
+
+### What to expect
+
+Prefill is faster; **generation is not, by design**. Decode is a single column
+per step, far below `XDNA1_MIN_BATCH`, and the NPU reaches ~19 GB/s through the
+shim against ~65 GB/s of DDR5 for the CPU, so it cannot win at any kernel
+quality. Expect prompt processing around 1.2-1.35x and generation unchanged.
+
 ## Results
 
 ### Model
@@ -274,7 +342,8 @@ so it needs a recent ggml: it does not compile against a tree from mid-2025
 `169e4a7ff`. Only `ggml-backend-impl.h` forces a source tree rather than
 installed headers.
 
-Load it as a plugin:
+Load it as a plugin -- see "Running a model" for the `--device` requirement
+that applies to everything except `llama-bench`:
 
 ```bash
 GGML_BACKEND_PATH=/path/to/libggml-xdna1.so llama-bench -m model.gguf -p 512
@@ -407,8 +476,13 @@ two apart.
 
 On this machine `/etc/security/limits.d/99-npu.conf` sets memlock unlimited but
 PipeWire's `20-pw-defaults.conf` sets `* - memlock 8192`, and 8 MB is what
-`pam_limits` leaves in place. Raise the limit for the session that runs the
-backend.
+`pam_limits` leaves in place -- `/proc/self/limits` shows 8388608 for both soft
+and hard, so it cannot be raised from inside the session either.
+
+```bash
+ulimit -l                      # 8192 means this will fail
+sudo prlimit --memlock=unlimited --pid $$    # or fix limits.d and log in again
+```
 
 ### `supports_op` must not depend on batch size
 
