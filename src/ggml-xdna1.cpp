@@ -602,12 +602,28 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
     const int64_t K = job.K, M = job.M, N = job.N;
     if (N <= 0) return true;
 
-    // The plan is chosen for plan_N, not N: MUL_MAT_ID runs one GEMM per
-    // expert and the routing gives each a different batch size, so planning on
-    // the actual N would pick a different layout per expert and repack the
-    // weight every time it is used.
-    const Plan pl = choose_plan(ctx, M, K, job.plan_N);
-    if (!pl.valid()) return false;
+    // A weight is packed for exactly one plan, so the plan has to be a property
+    // of the weight and not of this call. Recomputing it per call would break
+    // as soon as the same weight is used at two batch sizes -- `llama-bench -p
+    // 128,512`, or MUL_MAT_ID where the routing gives every expert a different
+    // column count -- because the second call would find a packing it could not
+    // use. So: the first call decides, and every later call adopts what is
+    // cached, even if a different plan would now look marginally better.
+    const WeightId wid = weight_id(job.wdata, (size_t)M * src0->nb[1],
+                                   (int)src0->type, K, M);
+    auto it = ctx->wcache.find(job.wdata);
+    if (it != ctx->wcache.end() && !(it->second.id == wid)) {
+        ctx->wcache.erase(it);            // address reused by a different tensor
+        it = ctx->wcache.end();
+    }
+    Plan pl;
+    if (it != ctx->wcache.end()) {
+        const PackedWeight& c = it->second;
+        pl = Plan{ c.shards, c.cores, c.Mw, c.Kp, 0.0 };
+    } else {
+        pl = choose_plan(ctx, M, K, job.plan_N);
+        if (!pl.valid()) return false;
+    }
     const int nsh = pl.shards;
     const int64_t Mw = pl.Mw, Kp = pl.Kp;
     const Kernel* kern = ensure_kernel(ctx, Mw, Kp, pl.cores);
@@ -628,12 +644,6 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
     const size_t a_slice = part.a_elems();
 
     // --- weights: dequantise, per-row INT8 quantise, pack. Cached by pointer.
-    const WeightId wid = weight_id(job.wdata, (size_t)M * src0->nb[1], (int)src0->type, K, M);
-    auto it = ctx->wcache.find(job.wdata);
-    if (it != ctx->wcache.end() && !(it->second.id == wid)) {
-        ctx->wcache.erase(it);            // address reused by a different tensor
-        it = ctx->wcache.end();
-    }
     if (it == ctx->wcache.end()) {
         if (!admit_weight(ctx, job.admit_key ? job.admit_key : job.wdata,
                       job.admit_bytes ? job.admit_bytes : (size_t)nsh * Mw * Kp))
@@ -696,11 +706,7 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
         it = ctx->wcache.emplace(job.wdata, std::move(w)).first;
     }
     const PackedWeight& w = it->second;
-    // The packing is specific to a plan, and the plan depends on N. A second
-    // matmul against the same weight with a different batch size would want a
-    // different layout, so keep the packing and reject the mismatch rather than
-    // repack; supports_op() then sends that call to the CPU.
-    if (w.shards != nsh || w.cores != pl.cores || w.Mw != Mw || w.Kp != Kp) return false;
+    GGML_ASSERT(w.shards == nsh && w.cores == pl.cores && w.Mw == Mw && w.Kp == Kp);
 
     // --- activations: per-column INT8 quantise (a column of B is a row of src1)
     const int64_t n_blocks = (N + TILE - 1) / TILE;
