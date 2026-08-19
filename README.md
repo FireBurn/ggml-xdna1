@@ -47,11 +47,11 @@ of every NPU run so drift would show:
 
 | model | prompt | CPU (8 threads) | XDNA1 | ratio |
 | :-- | --: | --: | --: | --: |
-| Gemma-2-2B | pp512 | 295.3 t/s | **379.9 t/s** | **1.29x** |
-| Gemma-4-E2B | pp128 | 296.8 t/s | 244.6 t/s | 0.82x |
-| Gemma-4-E2B | pp512 | 291.8 t/s | **347.9 t/s** | **1.19x** |
-| Gemma-4-E2B | pp1024 | 284.6 t/s | **336.3 t/s** | **1.18x** |
-| SmolLM2-135M | pp512 | 2904 t/s | 3017 t/s | 1.04x |
+| Gemma-2-2B | pp512 | 295.3 t/s | **383.8 t/s** | **1.30x** |
+| Gemma-4-E2B | pp512 | 293.5 t/s | **350.4 t/s** | **1.19x** |
+| Gemma-4-E2B | pp1024 | 285.7 t/s | **340.1 t/s** | **1.19x** |
+| SmolLM2-135M | pp512 | 2906 t/s | 3022 t/s | 1.04x |
+| Gemma-4-E2B | pp128 | 296.0 t/s | 274.8 t/s | 0.93x |
 
 **These CPU baselines are ~25% higher than earlier revisions of this file
 reported** (236 t/s for Gemma-2, 234 for Gemma-4). That is llama.cpp's CPU
@@ -65,13 +65,17 @@ same model measured 0.83x.
 
 The ratio improves with prompt length because the block loop is
 software-pipelined and a short prefill has too few blocks to overlap; the NPU
-only pulls ahead once there are enough. **pp128 is still a loss** and the gate
-does not currently catch it: at 128 tokens no shape wins, and a sweep shows only
-a threshold high enough to decline every one of them reaches parity
-(`XDNA1_CPU_GMACS=800` gives 0.99x there, at the cost of the pp512 win). The
-gate's cost model has no term for the pipeline's un-overlapped prologue, so its
-dependence on batch size is too shallow to separate the two cases with one
-number. That is the clearest open item.
+only pulls ahead once there are enough. pp128 was 0.72x when this started and
+is 0.93x now; raising `XDNA1_CPU_GMACS` towards 620 trades the long-prompt win
+for parity there.
+
+Two things got it most of the way. The cost model now charges `n_blocks + 1`
+blocks rather than `n_blocks`, because the first block's pack and upload hide
+behind nothing and the last block's output scaling has no successor to overlap
+with -- one block of un-overlapped work per matmul however long the prompt,
+which is what short prompts cannot amortise. And `supports_op` no longer varies
+its answer with batch size; see Known issues, because that one was worth 34% on
+its own.
 
 The manual `clflush` duplicates the cache maintenance `SYNC_BO` already
 performs, and skipping it is worth ~10%. It was opt-in while the only evidence

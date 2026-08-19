@@ -241,29 +241,34 @@ struct xdna1_context {
     // reasoned about -- the first attempt at deriving it from the CPU's
     // effective MAC rate was wrong in both directions:
     //
-    //   gate     pp128            pp512            pp1024
-    //   300      215.5  0.72x     326.1  1.11x     315.7  1.10x
-    //   600      243.3  0.82x     347.9  1.19x     336.3  1.18x
-    //   700        --             316.7  1.09x     307.9  1.08x
-    //   800      296.8  0.99x     295.7  1.01x     288.1  1.01x
-    //   CPU      298.3            291.8            284.6
+    //   gate     pp128            pp512
+    //   480      251.2  0.83x     353.5  1.20x
+    //   550      275.4  0.91x     352.7  1.20x
+    //   620      285.1  0.94x     319.7  1.08x
+    //   CPU      301.8            295.0
     //
-    // 600 is the optimum for prompts long enough to be worth offloading, and
-    // declining the marginal shapes is worth more than running them: it beats
-    // 300 by 7% at pp512. Short prompts are a different story -- at pp128 no
-    // shape wins, and only a gate high enough to decline every one of them
-    // reaches parity. That is the un-overlapped prologue of the block pipeline,
-    // which this model does not represent; its N-dependence is too shallow to
-    // separate the two cases with one number. Set XDNA1_CPU_GMACS=800 if short
-    // prompts are what matters.
+    // 550 is the best balance. Declining the marginal shapes is worth more
+    // than running them -- it beats the first calibration (300) by 7% at
+    // pp512 -- and short prompts, which were 0.72x when this started, are now
+    // 0.91x. Raise it towards 620 if short prompts are what matters.
     double derate = 2.8;
-    double cpu_mac_rate = 600e9;
+    double cpu_mac_rate = 550e9;
     bool   force = false;               // XDNA1_FORCE: offload regardless
 
     size_t cache_budget = 0;              // 0 = follow MemAvailable instead
     size_t cache_reserve = 2ull << 30;
     size_t cache_used = 0;
     std::unordered_set<const void*> admitted, declined;
+    // Largest batch each shape has ever been asked about. supports_op() must
+    // be a stable function of the op: llama.cpp reserves the graph at n_ubatch
+    // and allocates against that split, so a shape accepted at reserve time and
+    // declined at run time makes the scheduler disagree with its own
+    // allocation. Measured on Gemma-4 pp128 in a context reserved for 512:
+    // 196.5 t/s against 299.0 when the answer is consistent -- a 34% loss with
+    // no work offloaded at all. The reservation pass comes first and carries
+    // the largest batch, so latching the maximum pins the answer from the
+    // start.
+    std::unordered_map<uint64_t, int64_t> gate_n;
     std::mutex admit_mtx;
 };
 
@@ -402,9 +407,18 @@ double predicted_rate(const xdna1_context* ctx, int64_t M, int64_t K, int64_t N,
 
     const double per_block = overhead + (b_bytes + c_bytes) / bw
                            + macs_blk / (mac_per_core * p.cores);
+    // n_blocks + 1, not n_blocks: the block loop is software pipelined, so the
+    // first block's pack and upload are hidden behind nothing and the last
+    // block's output scaling has no successor to overlap with. That is one
+    // block's worth of un-overlapped work per matmul however long the prompt
+    // is, which is why short prompts lose -- at pp128 there are only two blocks
+    // to amortise it over against eight at pp512. Without this term the model's
+    // dependence on batch size is too shallow to tell the two cases apart, and
+    // no single threshold serves both.
+    //
     // Shards run concurrently on separate hardware contexts, so the matmul
     // takes one shard's time, not the sum.
-    const double t = ctx->derate * (cu_switch + a_bytes / bw + n_blocks * per_block);
+    const double t = ctx->derate * (cu_switch + a_bytes / bw + (n_blocks + 1) * per_block);
     return t > 0 ? (double)M * K * N / t : 0.0;
 }
 
@@ -726,7 +740,12 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
         Stopwatch sw(&g_t_aq);
         const auto* tr = ggml_get_type_traits(src1->type);
         const bool is_f32 = src1->type == GGML_TYPE_F32;
-        for (int64_t n = 0; n < N; ++n) {
+        // Columns are independent, and this runs before the block loop where
+        // there is no device work to hide it -- so it is pure added latency on
+        // every matmul, which is exactly what hurts short prompts.
+        const int nq = (int)ctx->shards.size();
+        ctx->pool.run(nq, [&](int t) {
+        for (int64_t n = t; n < N; n += nq) {
             const char* row = static_cast<const char*>(job.col(job, n));
             // For an f32 source, read the row in place: copying it into a
             // scratch buffer first is a full N*K memcpy for nothing.
@@ -747,6 +766,7 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
             quantize_row(in, q, K, s > 0.0f ? 1.0f / s : 0.0f);
             if (Kp > K) std::memset(q + K, 0, Kp - K);   // pad columns
         }
+        });
     }
 
 
@@ -1073,6 +1093,13 @@ static bool xdna1_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op)
         N = b->ne[1];
     }
     if (op->op != GGML_OP_MUL_MAT_ID && N < ctx->min_batch) return false;  // decode stays on the CPU
+
+    {   // Judge every call at the largest batch this shape has been seen with.
+        std::lock_guard<std::mutex> lk(ctx->admit_mtx);
+        int64_t& seen = ctx->gate_n[((uint64_t)M << 32) | (uint32_t)K];
+        if (N > seen) seen = N;
+        N = seen;
+    }
 
     // M and K no longer have to be multiples of 64: choose_plan() pads both.
     const Plan pl = choose_plan(ctx, M, K, N);
