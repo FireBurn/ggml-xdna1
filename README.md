@@ -336,22 +336,27 @@ sudo sh -c 'echo 0000:c6:00.1 > /sys/bus/pci/drivers/amdxdna/unbind'
 sudo sh -c 'echo 0000:c6:00.1 > /sys/bus/pci/drivers/amdxdna/bind'
 ```
 
-### One `test-backend-ops` case fails by design
+### INT8 leaves little headroom on tiny outputs
+
+The whole suite passes:
 
 ```
-MUL_MAT(type_a=f32,type_b=f32,m=1,n=1,k=2048): ERR = 0.0027 > 0.0005
+GGML_BACKEND_PATH=... XDNA1_FORCE=1 XDNA1_MIN_BATCH=1 test-backend-ops test -b xdna1
+  1245/1245 tests passed      (365 MUL_MAT, 872 MUL_MAT_ID)
 ```
 
-A single 2048-element dot product, quantised to INT8 on both operands, with no
-other outputs to average the error metric over. It is INT8 precision, not a
-wrong answer, and it is unreachable in normal use -- both `XDNA1_MIN_BATCH` and
-the offload gate exclude a 1x1 output. It only runs with `XDNA1_FORCE=1
-XDNA1_MIN_BATCH=1`, which is how the other 1244 cases are exercised.
+but `MUL_MAT(f32,f32,m=1,n=1,k=2048)` sits close to the 5e-4 tolerance -- a
+single 2048-element dot product, INT8 on both operands, with no other outputs
+for the error metric to average over. It has measured 0.0027 on one packing
+choice and inside tolerance on another. Nothing in normal use reaches it:
+`XDNA1_MIN_BATCH` and the offload gate both exclude a 1x1 output, which is why
+the suite needs both overridden to run at all.
 
-Note that the suite needs `supports_op` to answer true for `GGML_OP_NONE` and
+Note the suite also needs `supports_op` to answer true for `GGML_OP_NONE` and
 the view ops, as every upstream backend does: it asks about *every tensor in
 the context*, not just the op under test, so answering false makes it skip
-every case and report OK.
+every case and report OK. That is what previously made this backend look
+untestable.
 
 ## Synthesising kernels instead of compiling them
 
