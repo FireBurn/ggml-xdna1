@@ -34,7 +34,7 @@ software-pipelined and there is little to overlap.
 ### Model
 
 ```bash
-GGML_BACKEND_PATH=./build/lib/libggml-xdna1.so XDNA1_NO_CLFLUSH=1 \
+GGML_BACKEND_PATH=./build/lib/libggml-xdna1.so \
   llama-bench -m gemma-4-E2B-it-Q4_K_M.gguf -p 512 -n 0 -t 8 -r 3
 ```
 
