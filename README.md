@@ -33,11 +33,11 @@ XDNA1_KERNELS=./kernels-g4 GGML_BACKEND_PATH=./build/lib/libggml-xdna1.so \
   llama-bench -m gemma-4-E2B-it-Q4_K_M.gguf -p 128 -n 0 -t 8 -r 2
 ```
 
-| backend | pp128 |
-| :-- | --: |
-| CPU (8 threads) | 214.9 t/s |
-| XDNA1 (4 contexts) | 117.5 t/s |
-| XDNA1 with `XDNA1_NO_CLFLUSH=1` | 135.3 t/s |
+| backend | pp128 | pp256 |
+| :-- | --: | --: |
+| CPU (8 threads) | 240.8 t/s | 248.0 t/s |
+| XDNA1 (4 contexts) | 133.5 t/s | |
+| XDNA1 with `XDNA1_NO_CLFLUSH=1` | 147.1 t/s | 175.1 t/s |
 
 `XDNA1_NO_CLFLUSH=1` skips a manual `clflush` that duplicates the driver's own
 `SYNC_BO` cache maintenance. It is worth 15% and has passed every correctness

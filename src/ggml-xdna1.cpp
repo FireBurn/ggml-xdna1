@@ -94,7 +94,10 @@ struct PackedWeight {
 // kernel does not achieve this; it hangs (see README).
 struct Shard {
     Xdna1Driver drv;
-    std::unique_ptr<BufferObject> bo_a, bo_b, bo_c;
+    std::unique_ptr<BufferObject> bo_a, bo_c;
+    // Two B buffers: block i+1 is packed and uploaded while block i runs on the
+    // NPU. Uploads used to sit in the shadow of a blocking wait.
+    std::unique_ptr<BufferObject> bo_b[2];
     std::vector<int32_t> cstage;   // C for the shard's whole M range
     // Which weight slice currently sits in bo_a, so it is not re-uploaded for
     // every N-block. Weights do not change between blocks of the same matmul.
@@ -159,7 +162,7 @@ struct xdna1_context {
     std::vector<float>   f32;
     std::vector<int8_t>  q8;
     std::vector<float>   bscale;
-    std::vector<int8_t>  bblock;   // one packed B block, shared by all shards
+    std::vector<int8_t>  bblock[2];   // packed B, double buffered, shared by all shards
 
     // Per-context device buffer capacities. A shape whose dispatch does not fit
     // these must not be offloaded: the kernel's DMA lengths come from the
@@ -423,73 +426,76 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
     float* dst_f = static_cast<float*>(dst->data);
     bool ok = true;
 
-    for (int64_t blk = 0; blk < n_blocks; ++blk) {
-        const int n_valid = (int)std::min<int64_t>(TILE, N - blk * TILE);
+    // Pack one B block for the given N-block into ctx->bblock[slot].
+    auto pack_block = [&](int64_t blk, int slot) {
+        Stopwatch sw(&g_t_bpk);
         const size_t kspan = (size_t)part.kt() * TILE * TILE;
-
-        // Every shard and every M-chunk wants byte-identical B, so build it
-        // once here rather than nsh times inside the pool.
-        {
-            Stopwatch sw(&g_t_bpk);
-            ctx->bblock.assign(kspan, 0);
-            for (int kt = 0; kt < part.kt(); ++kt) {
-                int8_t* tile = ctx->bblock.data() + (size_t)kt * TILE * TILE;
-                const int64_t kbase = kt * TILE;
-                for (int n = 0; n < n_valid; ++n) {
-                    const int8_t* col = ctx->q8.data() + (size_t)(blk * TILE + n) * K + kbase;
-                    for (int k = 0; k < TILE; ++k) tile[tile_off_b(k, n)] = col[k];
-                }
+        const int n_valid = (int)std::min<int64_t>(TILE, N - blk * TILE);
+        auto& bb = ctx->bblock[slot];
+        bb.assign(kspan, 0);
+        for (int kt = 0; kt < part.kt(); ++kt) {
+            int8_t* tile = bb.data() + (size_t)kt * TILE * TILE;
+            const int64_t kbase = kt * TILE;
+            for (int n = 0; n < n_valid; ++n) {
+                const int8_t* col = ctx->q8.data() + (size_t)(blk * TILE + n) * K + kbase;
+                for (int k = 0; k < TILE; ++k) tile[tile_off_b(k, n)] = col[k];
             }
         }
+    };
 
-        Stopwatch* swd = new Stopwatch(&g_t_npu);
+    // Upload B (and A on first use) for a block. Safe to run while another
+    // block is on the NPU, because the two use different B buffers and
+    // different driver pipeline slots.
+    std::vector<uint64_t> seq(nsh, 0);
+    auto upload = [&](int slot) {
         ctx->pool.run(nsh, [&](int sh) {
             Shard& S = *ctx->shards[sh];
-
-            Stopwatch* tb = (sh == 0) ? new Stopwatch(&g_t_bup) : nullptr;
-            int8_t* bdst = static_cast<int8_t*>(S.bo_b->host_ptr);
-            const size_t reps = kern->b_elems / kspan;   // 1 when B is MemTile-staged
-            for (size_t r = 0; r < reps; ++r)
-                std::memcpy(bdst + r * kspan, ctx->bblock.data(), kspan);
-            S.bo_b->sync_to_device(kern->b_elems);
-            delete tb;
-
-            // The kernel covers Mk rows; the shard covers Mw, so walk the
-            // chunks. Staging B costs BD IDs in proportion to the kernel's M,
-            // which is why a smaller kernel plus chunking is what makes the
-            // MemTile path legal at all.
+            const size_t kspan = (size_t)part.kt() * TILE * TILE;
+            {
+                Stopwatch* tb = (sh == 0) ? new Stopwatch(&g_t_bup) : nullptr;
+                int8_t* bdst = static_cast<int8_t*>(S.bo_b[slot]->host_ptr);
+                const size_t reps = kern->b_elems / kspan;
+                for (size_t r = 0; r < reps; ++r)
+                    std::memcpy(bdst + r * kspan, ctx->bblock[slot].data(), kspan);
+                S.bo_b[slot]->sync_to_device(kern->b_elems);
+                delete tb;
+            }
             const size_t a_chunk = part.a_elems();
-            const size_t c_chunk = part.c_elems();
-            for (int64_t ch = 0; ch < chunks; ++ch) {
-                const size_t a_off = ((size_t)sh * chunks + ch) * a_chunk;
-                if (S.a_src != w.a.data() || S.a_off != a_off) {
-                    Stopwatch* ta = (sh == 0) ? new Stopwatch(&g_t_aup) : nullptr;
-                    std::memcpy(S.bo_a->host_ptr, w.a.data() + a_off, a_chunk);
-                    S.bo_a->sync_to_device(a_chunk);
-                    delete ta;
-                    S.a_src = w.a.data();
-                    S.a_off = a_off;
-                }
-
-                if (!S.drv.setup_gemm_pipeline(0, kern->insts.data(), kern->insts.size(),
-                                               *S.bo_a, *S.bo_b, *S.bo_c, kern->cu)) { ok = false; return; }
-                uint64_t seq = 0;
-                { Stopwatch* th = (sh == 0) ? new Stopwatch(&g_t_hw) : nullptr;
-                  if (!S.drv.submit_gemm_async(0, *S.bo_a, *S.bo_b, *S.bo_c, &seq) ||
-                      !S.drv.wait_gemm_seq(seq, 60000)) { ok = false; delete th; return; }
-                  delete th; }
-                { Stopwatch* tc = (sh == 0) ? new Stopwatch(&g_t_cget) : nullptr;
-                  S.bo_c->sync_from_device(c_chunk * sizeof(int32_t)); delete tc; }
-                std::memcpy(S.cstage.data() + (size_t)ch * c_chunk, S.bo_c->host_ptr,
-                            c_chunk * sizeof(int32_t));
+            const size_t a_off = (size_t)sh * a_chunk;
+            if (S.a_src != w.a.data() || S.a_off != a_off) {
+                Stopwatch* ta = (sh == 0) ? new Stopwatch(&g_t_aup) : nullptr;
+                std::memcpy(S.bo_a->host_ptr, w.a.data() + a_off, a_chunk);
+                S.bo_a->sync_to_device(a_chunk);
+                S.a_src = w.a.data();
+                S.a_off = a_off;
+                delete ta;
             }
         });
-        delete swd;
-        if (!ok) return false;
+    };
 
-        // dst is column-major here (ne0 = M contiguous), so walk n outside and
-        // m inside to keep the writes sequential.
-        Stopwatch swo(&g_t_out);
+    auto submit = [&](int slot) {
+        ctx->pool.run(nsh, [&](int sh) {
+            Shard& S = *ctx->shards[sh];
+            if (!S.drv.setup_gemm_pipeline(slot, kern->insts.data(), kern->insts.size(),
+                                           *S.bo_a, *S.bo_b[slot], *S.bo_c, kern->cu)) { ok = false; return; }
+            if (!S.drv.submit_gemm_async(slot, *S.bo_a, *S.bo_b[slot], *S.bo_c, &seq[sh])) ok = false;
+        });
+    };
+
+    // Wait for a submitted block and read its C back.
+    auto wait_and_fetch = [&](int slot) {
+        Stopwatch sw(&g_t_hw);
+        ctx->pool.run(nsh, [&](int sh) {
+            Shard& S = *ctx->shards[sh];
+            if (!S.drv.wait_gemm_seq(seq[sh], 60000)) { ok = false; return; }
+            S.bo_c->sync_from_device(part.c_elems() * sizeof(int32_t));
+            std::memcpy(S.cstage.data(), S.bo_c->host_ptr, part.c_elems() * sizeof(int32_t));
+        });
+    };
+
+    auto scale_out = [&](int64_t blk) {
+        Stopwatch sw(&g_t_out);
+        const int n_valid = (int)std::min<int64_t>(TILE, N - blk * TILE);
         const int mt_shard = (int)(Mw / TILE);
         for (int sh = 0; sh < nsh; ++sh) {
             const int32_t* c = ctx->shards[sh]->cstage.data();
@@ -507,6 +513,23 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
                 }
             }
         }
+    };
+
+    // Software pipeline: stage block i+1 while block i is on the NPU.
+    pack_block(0, 0);
+    upload(0);
+    submit(0);
+    if (!ok) return false;
+
+    for (int64_t blk = 0; blk < n_blocks; ++blk) {
+        const int slot = (int)(blk & 1);
+        // Stage the next block while this one is on the NPU.
+        if (blk + 1 < n_blocks) { pack_block(blk + 1, slot ^ 1); upload(slot ^ 1); }
+        wait_and_fetch(slot);
+        if (!ok) return false;
+        if (blk + 1 < n_blocks) submit(slot ^ 1);
+        scale_out(blk);
+        if (!ok) return false;
     }
     return true;
 }
@@ -662,16 +685,18 @@ static bool xdna1_bring_up() {
 
     // Sized for the largest dispatch the heap allows, since shapes are not
     // known until the model runs.
-    const size_t cap_a = 24ull << 20, cap_b = 24ull << 20, cap_c = 8ull << 20;
+    // Two B buffers plus A and C must fit one 64 MB device heap.
+    const size_t cap_a = 20ull << 20, cap_b = 14ull << 20, cap_c = 8ull << 20;
     ctx->cap_a = cap_a; ctx->cap_b = cap_b; ctx->cap_c = cap_c;
 
     for (int i = 0; i < want; ++i) {
         auto sh = std::make_unique<Shard>();
         if (!sh->drv.init("/dev/accel/accel0", 1)) break;
-        sh->bo_a = sh->drv.alloc_bo(cap_a, BoType::Dev);
-        sh->bo_b = sh->drv.alloc_bo(cap_b, BoType::Dev);
-        sh->bo_c = sh->drv.alloc_bo(cap_c, BoType::Dev);
-        if (!sh->bo_a || !sh->bo_b || !sh->bo_c) break;
+        sh->bo_a    = sh->drv.alloc_bo(cap_a, BoType::Dev);
+        sh->bo_b[0] = sh->drv.alloc_bo(cap_b, BoType::Dev);
+        sh->bo_b[1] = sh->drv.alloc_bo(cap_b, BoType::Dev);
+        sh->bo_c    = sh->drv.alloc_bo(cap_c, BoType::Dev);
+        if (!sh->bo_a || !sh->bo_b[0] || !sh->bo_b[1] || !sh->bo_c) break;
         sh->cstage.resize(cap_c / sizeof(int32_t));
         ctx->shards.push_back(std::move(sh));
     }

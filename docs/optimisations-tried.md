@@ -123,6 +123,30 @@ It is nevertheless **opt-in** via `XDNA1_NO_CLFLUSH=1`, not the default. Three
 clean runs are not enough to conclude a coherency operation is redundant, and
 the failure mode is silent wrong answers rather than a crash.
 
+## 9. Software-pipelining the block loop (a real win)
+
+Until now a shard did everything in strict order: pack B, upload B, upload the
+weight slice, submit, block in `wait`, read C back, scale the output. The NPU
+sat idle through every upload and the host sat idle through every wait.
+
+With two B buffers per shard and two driver pipeline slots, block *i+1* is
+packed and uploaded while block *i* is still on the NPU, and the output scaling
+of block *i* is moved after the submit of *i+1* so it overlaps too.
+
+| | pp128 |
+| :-- | --: |
+| serial | 117.5 t/s |
+| pipelined | 135.0 t/s |
+| pipelined + `XDNA1_NO_CLFLUSH=1` | 147.1 t/s |
+
+The benefit grows with the number of blocks, since a two-block prefill only has
+one overlap to exploit:
+
+| | CPU | NPU | ratio |
+| :-- | --: | --: | --: |
+| pp128 | 240.8 t/s | 147.1 t/s | 0.61x |
+| pp256 | 248.0 t/s | 175.1 t/s | 0.71x |
+
 ## What this means
 
 The kernel is bound by **pipeline depth, not DMA volume**. All three attempts
