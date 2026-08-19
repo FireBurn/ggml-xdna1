@@ -479,3 +479,57 @@ Measured end to end on Gemma-2-2B pp512: B upload 257 ms -> 50 ms, and
 1.30x -> 1.34x against the CPU backend. A-up is now the largest host item at
 171 ms, and it is the one that cannot be removed the same way -- it is
 different bytes every matmul, not the same bytes repeated.
+
+## The host is no longer the bottleneck, and the profile now says so
+
+Packing B was the slowest host phase: 102 ms per Gemma-2 prefill to permute
+61 MB, which is 0.6 GB/s for what is only a shuffle. The destination groups
+elements into 8x8 (k, n) sub-blocks, so writing it column by column jumps 512
+bytes every eight k. Walking sub-blocks instead makes each one eight 8-byte
+loads and one contiguous 64-byte store:
+
+```
+B-pack   204 ms -> 63 ms   (per two prefills)   3.2x
+```
+
+And it bought almost nothing. Throughput went 396.6 -> 397.5 t/s, because `hw`
+-- the time spent blocked waiting for the device -- rose 1051 -> 1173 ms by
+almost exactly the amount saved. 141 ms of host work removed, 122 ms of extra
+waiting, 19 ms of wall clock.
+
+That is the structural result, and it changes what is worth doing next. Per
+Gemma-2 prefill after all of today's work:
+
+```
+device, waited on          587 ms
+our host work              157 ms   A-up 85, B-pack 32, output 52, B-up 24, act-quant 19
+llama.cpp, not offloaded   ~545 ms
+```
+
+The host work overlaps the device by construction -- the block loop stages
+block i+1 while block i runs -- so `hw` is only the residual the host could not
+cover. It is large, which means the device is saturated and **host-side
+optimisation now converts to wall clock at roughly 15%**. The earlier host wins
+(activation quantisation, the shim B replay) were worth taking when that figure
+was 40%; they are not any more.
+
+The B-pack rewrite is kept regardless: it returns a CPU core to llama.cpp for
+the 42% of the graph that is still its work, which is why the ratio moved at
+all (1.34x -> 1.35x).
+
+What is left is device time, and it is mostly DMA. Per 2304x2304 four-core
+dispatch, measured 861 us against a model that accounts for it roughly as:
+
+```
+fixed overhead     85 us
+A stream          278 us      <-- the whole of A, re-read every N-block
+B + C              39 us
+compute           351 us
+```
+
+A is re-read from DDR once per 64-column block, eight times for a 512-token
+prefill, because the core walks (mt, nt, kt) with nt = 1 and has nowhere to keep
+a second C tile. Cutting it means a wide accumulator holding several C tiles in
+core memory -- which is already recorded above as measured and 21% slower. That
+measurement predates the four-core kernel and the shim B replay, so it is the
+one rejected idea worth re-testing before concluding the device side is done.

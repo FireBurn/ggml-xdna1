@@ -784,13 +784,47 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
         const int n_valid = (int)std::min<int64_t>(TILE, N - blk * TILE);
         auto& bb = ctx->bblock[slot];
         bb.assign(kspan, 0);
+        // The destination layout groups elements into 8x8 (k, n) sub-blocks, so
+        // writing it column by column scatters every byte: the offset jumps 512
+        // bytes every eight k. Walking sub-blocks instead makes each one eight
+        // 8-byte loads and one contiguous 64-byte store -- the same transpose,
+        // but sequential on both ends. This was the slowest host phase at
+        // 0.6 GB/s for a pure permutation.
+        const int8_t* q8 = ctx->q8.data();
         ctx->pool.run(nsh, [&](int t) {
             for (int kt = t; kt < n_kt; kt += nsh) {
                 int8_t* tile = bb.data() + (size_t)kt * TILE * TILE;
                 const int64_t kbase = kt * TILE;
-                for (int n = 0; n < n_valid; ++n) {
-                    const int8_t* col = ctx->q8.data() + (size_t)(blk * TILE + n) * Kp + kbase;
-                    for (int k = 0; k < TILE; ++k) tile[tile_off_b(k, n)] = col[k];
+                for (int nb = 0; nb < TILE / MMUL_T; ++nb) {
+                    uint64_t row[MMUL_T];
+                    for (int nn = 0; nn < MMUL_T; ++nn) {
+                        const int n = nb * MMUL_T + nn;
+                        row[nn] = 0;
+                        if (n < n_valid)
+                            std::memcpy(&row[nn],
+                                        q8 + (size_t)(blk * TILE + n) * Kp + kbase,
+                                        sizeof(uint64_t));
+                    }
+                    for (int kb = 0; kb < TILE / MMUL_S; ++kb) {
+                        int8_t* o = tile + ((size_t)kb * (TILE / MMUL_T) + nb) * (MMUL_S * MMUL_T);
+                        for (int kk = 0; kk < MMUL_S; ++kk) {
+                            uint64_t w = 0;
+                            for (int nn = 0; nn < MMUL_T; ++nn)
+                                w |= ((row[nn] >> (8 * kk)) & 0xFFull) << (8 * nn);
+                            std::memcpy(o + kk * MMUL_T, &w, sizeof(w));
+                        }
+                        // Advance the eight source rows by one 8-byte group.
+                        if (kb + 1 < TILE / MMUL_S)
+                            for (int nn = 0; nn < MMUL_T; ++nn) {
+                                const int n = nb * MMUL_T + nn;
+                                row[nn] = 0;
+                                if (n < n_valid)
+                                    std::memcpy(&row[nn],
+                                                q8 + (size_t)(blk * TILE + n) * Kp
+                                                   + kbase + (kb + 1) * MMUL_S,
+                                                sizeof(uint64_t));
+                            }
+                    }
                 }
             }
         });
