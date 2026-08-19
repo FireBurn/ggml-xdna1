@@ -711,3 +711,68 @@ costs nothing much when the DMA was never overlapping anyway.
 Device time is roughly 45% of a prefill, so a 1.31-1.35x device speedup is
 worth about 11% end to end -- the largest single item found since the four-core
 kernel.
+
+## What the AIE-ML architecture manual (AM020) settles
+
+Everything above was derived by measurement and bisection. The manual confirms
+some of it, eliminates one hypothesis outright, and puts a hard number on the
+ceiling we are working against.
+
+**Core data memory.** 64 KB in eight 8 KB banks, pairwise interleaved into four
+16 KB banks from the programmer's view. Each bank is *single-ported*. Arbitration
+is round-robin, one request per bank per cycle, and losers "are stalled for one
+cycle and the hardware retries". So the tile DMA and the vector core genuinely do
+contend -- but only when they touch the same bank.
+
+**That hypothesis is dead.** Reading the assigned addresses out of
+`input_with_addresses.mlir`, the allocator has already done the right thing. Per
+core:
+
+```
+bank 0   a_cons_buff_1 (5120), in_b_cons_buff_1 (1024)
+bank 1   c_buff_0     (16384)
+bank 2   c_buff_1     (32768)
+bank 3   a_cons_buff_0 (53248), in_b_cons_buff_0 (49152)
+```
+
+The ping-pong halves are in different banks, so while the core reads buff_0 from
+bank 3 the DMA fills buff_1 in bank 0, and C alternates between banks 1 and 2.
+There is nothing to win here.
+
+**The core has two load units and one store unit** (AGUA, AGUB, AGUS), and the
+vector unit does **256 int8 MACs per cycle**. At ~1.7 GHz that is 435 GMAC/s per
+core against the 245 GMAC/s we measure -- 56% of peak, so there is real headroom
+in the kernel itself.
+
+**The shim is the wall, and we are already against it.** The array interface DMA
+has "four independent channels, two MM2S (read from external memory) and two
+S2MM... each channel can sustain 4 bytes per cycle". Two read channels at 4 B/cycle
+is 8 B/cycle, or 13.6 GB/s at 1.7 GHz. Re-deriving the bandwidth from the
+one-core/four-core pair -- correctly this time, accounting for the one-core
+kernel replicating B, which the earlier arithmetic did not -- gives:
+
+```
+measured shim read bandwidth   13.5 GB/s
+AM020 ceiling                  13.6 GB/s
+```
+
+A 1% match. **Both MM2S channels are saturated whenever the DMA runs.** No
+scheduling change can make the bytes arrive faster; the only lever on DMA time is
+moving fewer bytes, which is exactly what the wide accumulator does and why it
+paid.
+
+It also revises the earlier split of a 2304x2304 dispatch. The correct
+decomposition is 445 us of DMA, 347 us of compute and 85 us of overhead, summing
+to 877 against 862-879 measured -- and the same constants predict 1024x8192 to
+within 0.2%.
+
+**The open question is sharpened, not answered.** The DMA runs at the hardware
+ceiling *while it runs*, and compute runs at 56% of peak, but they run one after
+the other: 445 + 347 rather than max(445, 347). Overlapping them is still worth
+about 1.6x on device time. Bank conflicts are eliminated, and buffer depth is
+eliminated (2 -> 3 measured flat), which leaves the MemTile hop -- A is staged
+there as 16 KB four-tile objects and split to the cores, and that is the one
+structural element not yet ruled out.
+
+Also confirmed: the shim has **16 shared buffer descriptors**, which is the
+budget the `repeat_count` experiment ran out of at seven groups.
