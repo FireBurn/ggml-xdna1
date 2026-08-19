@@ -391,6 +391,26 @@ sudo sh -c 'echo 0000:c6:00.1 > /sys/bus/pci/drivers/amdxdna/unbind'
 sudo sh -c 'echo 0000:c6:00.1 > /sys/bus/pci/drivers/amdxdna/bind'
 ```
 
+### `supports_op` must not depend on batch size
+
+llama.cpp reserves its scheduler at `n_ubatch` and allocates against the split
+that produces. If a shape is accepted at reservation (N=512) and declined when
+the real graph runs (N=128), the scheduler disagrees with its own allocation,
+and the cost is severe and silent:
+
+```
+Gemma-4-E2B pp128, context reserved for 512, nothing offloaded either way
+  answer varies with N     196.5 t/s
+  answer consistent        299.0 t/s      (CPU: 301.8)
+```
+
+A 34% loss with every profile counter reading zero -- no work reached the
+device in either case. Anything that makes `supports_op` a function of more
+than the op itself is a trap of this shape. The offload gate is inherently
+batch-size dependent, so it latches the largest batch each shape has been asked
+about; the reservation pass comes first and carries the maximum, which pins the
+answer from the first query.
+
 ### INT8 leaves little headroom on tiny outputs
 
 The whole suite passes:

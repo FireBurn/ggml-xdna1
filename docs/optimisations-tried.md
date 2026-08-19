@@ -383,3 +383,53 @@ shapes it can express and cannot express the shapes that would want it.
 
 The flag is kept because the trade is a latency-versus-bytes one and could move
 with a deeper MemTile buffer, but nothing should be built on it as it stands.
+
+## supports_op must be a stable function of the op
+
+The offload gate is batch-size dependent by construction -- a shape worth
+running at 512 columns is not worth running at 128. That turned out to be
+unsafe in a way that cost more than the gate ever saved.
+
+llama.cpp reserves its scheduler at `n_ubatch` and allocates against the split
+that produces. A shape accepted at reservation (N=512) and declined when the
+real graph runs (N=128) makes the scheduler disagree with its own allocation:
+
+```
+Gemma-4-E2B pp128, context reserved for 512
+  gate 550, answer varies with N      196.5 t/s
+  gate 550 + min_batch 600            299.0 t/s     (CPU 301.8)
+```
+
+Identical gate, identical shapes, and **nothing offloaded in either case** --
+every profile counter read zero. The only difference is whether `supports_op`
+gave the same answer at reserve time and at run time. It is worth 34%.
+
+This was present from the moment the gate was added and invisible in every
+measurement taken at pp512, where reserve and run agree. It only appears when
+the prompt is shorter than `n_ubatch`, which is the common case in real use and
+was exactly the configuration that looked unfixable.
+
+The fix is to latch the largest batch each shape has been asked about and judge
+every later call at that. The reservation pass comes first and carries the
+maximum, so the answer is pinned from the first query. The general lesson:
+`supports_op` is consulted during planning as well as execution, and the
+scheduler assumes it is pure. Any state it depends on has to be stable for the
+lifetime of the shape, not merely deterministic.
+
+## Two cheaper fixes found alongside it
+
+**The cost model was missing a block.** It charged `n_blocks * per_block`, but
+the block loop is software pipelined: the first block's pack and upload hide
+behind nothing, and the last block's output scaling has no successor to overlap
+with. That is one block of un-overlapped work per matmul however long the
+prompt, and it is precisely what a short prompt cannot amortise. Without the
+term the model's N=128 and N=512 predictions for the same shape were too close
+for any threshold to separate them (643 against 794); with it they are 468
+against 712, and one threshold serves both.
+
+**Activation quantisation was serial.** It ran as a plain loop on the calling
+thread while the shard pool sat idle -- 33 ms per prefill, and all of it before
+the block loop where there is no device work to hide it. Across the pool it is
+about 1 ms.
+
+Together with the stable-answer fix, pp128 went from 0.72x to 0.93x.
