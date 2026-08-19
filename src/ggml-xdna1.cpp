@@ -42,7 +42,7 @@ using namespace ggml_xdna1;
 // Set XDNA1_PROFILE=1 to print where mul_mat time goes.
 static bool xdna1_profile() { static bool p = getenv("XDNA1_PROFILE") != nullptr; return p; }
 static double g_t_wq = 0, g_t_aq = 0, g_t_acp = 0, g_t_bpk = 0, g_t_npu = 0, g_t_out = 0;
-static double g_t_bup = 0, g_t_hw = 0, g_t_aup = 0, g_t_cget = 0;
+static double g_t_bup = 0, g_t_hw = 0, g_t_aup = 0, g_t_cget = 0, g_t_apf = 0;
 // Sinks are only ever written from the calling thread; phases that fan out to
 // the pool are timed around the whole pool.run() call, giving wall time.
 struct Stopwatch {
@@ -146,20 +146,28 @@ struct PackedWeight {
 // kernel does not achieve this; it hangs (see README).
 struct Shard {
     Xdna1Driver drv;
-    std::unique_ptr<BufferObject> bo_a, bo_c;
+    std::unique_ptr<BufferObject> bo_c;
     // Two B buffers: block i+1 is packed and uploaded while block i runs on the
     // NPU. Uploads used to sit in the shadow of a blocking wait.
     std::unique_ptr<BufferObject> bo_b[2];
+    std::unique_ptr<BufferObject> bo_a[2];
     std::vector<int32_t> cstage;   // C for the shard's whole M range
-    // Which weight slice currently sits in bo_a, so it is not re-uploaded for
-    // every N-block. Weights do not change between blocks of the same matmul.
-    // Which weight slice this shard's device buffer already holds. Identified
-    // by generation rather than by w.a.data(): that is a heap pointer, and the
-    // allocator hands the same address back after a cache entry is dropped, so
-    // a repacked weight compared equal and the upload was skipped -- leaving
-    // the device computing against the previous weight's bytes.
-    uint64_t a_gen = 0;
-    size_t   a_off = SIZE_MAX;
+    // Which weight slice each A buffer holds, so it is not re-uploaded for
+    // every N-block. Identified by generation rather than by w.a.data(): that
+    // is a heap pointer, and the allocator hands the same address back after a
+    // cache entry is dropped, so a repacked weight compared equal and the
+    // upload was skipped -- leaving the device computing against the previous
+    // weight's bytes.
+    //
+    // Two A buffers so the next matmul's weights can be uploaded while this
+    // one is still on the device. The upload sits in each matmul's prologue,
+    // where the device has nothing to do, and skipping it entirely measured
+    // 391 -> 423 t/s on Gemma-2 pp512 -- an 8% ceiling that only overlapping
+    // can collect. Affordable because the shim B replay cut the B buffers from
+    // 12 MiB to one K column.
+    uint64_t a_gen[2] = {0, 0};
+    size_t   a_off[2] = {SIZE_MAX, SIZE_MAX};
+    int      a_slot = 0;
 };
 
 // Fixed pool, so a dispatch does not pay thread creation. Shard 0 runs on the
@@ -269,6 +277,15 @@ struct xdna1_context {
     // the largest batch, so latching the maximum pins the answer from the
     // start.
     std::unordered_map<uint64_t, int64_t> gate_n;
+
+    // Which weight follows which, learned as the graph runs. Looking ahead
+    // inside one graph_compute call is not enough: the scheduler splits the
+    // graph wherever a CPU op intervenes, and an FFN's matmuls are separated by
+    // elementwise work, so a split often holds a single matmul and has no next
+    // node to point at. The order is identical every prefill, so remembering it
+    // gives a prefetch target from the second prefill onwards.
+    std::unordered_map<const void*, const void*> succ;
+    const void* last_w = nullptr;
     std::mutex admit_mtx;
 };
 
@@ -343,7 +360,9 @@ bool admit_weight(xdna1_context* ctx, const void* p, size_t bytes) {
 // buffers -- see xdna1_context::cap_a.
 bool dispatch_fits(const xdna1_context* ctx, int64_t M, int64_t K, int cores) {
     const size_t a = (size_t)M * K;                       // packed A, bytes
-    const size_t b = a / (size_t)cores;                   // B is sent once per group
+    // Four cores replay one K column from the shim descriptor; one core has no
+    // such descriptor and needs B replicated to the length of A.
+    const size_t b = cores > 1 ? (size_t)K * TILE : a;
     const size_t c = (size_t)M * TILE * sizeof(int32_t);
     return a <= ctx->cap_a && b <= ctx->cap_b && c <= ctx->cap_c;
 }
@@ -577,6 +596,9 @@ static ggml_backend_buffer_type xdna1_buft = {
 
 // -------------------------------------------------------------------- mul_mat
 
+static bool xdna1_gemm(xdna1_context* ctx, const struct GemmJob& job,
+                       const void* next_wdata = nullptr);
+
 // One GEMM, described so that MUL_MAT and the per-expert GEMMs of MUL_MAT_ID
 // share the entire dispatch pipeline. The two differ only in where a column of
 // B comes from and where its results go, so those are the only parts that are
@@ -620,7 +642,8 @@ static float* job_out_id(const GemmJob& j, int64_t n) {
          + slot * j.dst->nb[1] + tok * j.dst->nb[2]);
 }
 
-static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
+static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job,
+                       const void* next_wdata) {
     const ggml_tensor* src0 = job.wsrc;
     const ggml_tensor* src1 = job.bsrc;
     const int64_t K = job.K, M = job.M, N = job.N;
@@ -649,6 +672,13 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
         pl = choose_plan(ctx, M, K, job.plan_N);
         if (!pl.valid()) return false;
     }
+    if (ctx->last_w && ctx->last_w != job.wdata) ctx->succ[ctx->last_w] = job.wdata;
+    ctx->last_w = job.wdata;
+    if (!next_wdata) {
+        auto sit = ctx->succ.find(job.wdata);
+        if (sit != ctx->succ.end()) next_wdata = sit->second;
+    }
+
     const int nsh = pl.shards;
     const int64_t Mw = pl.Mw, Kp = pl.Kp;
     const Kernel* kern = ensure_kernel(ctx, Mw, Kp, pl.cores);
@@ -849,14 +879,19 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
             }
             const size_t a_chunk = a_slice;
             const size_t a_off = (size_t)sh * a_chunk;
-            if (S.a_gen != w.gen || S.a_off != a_off) {
+            int use = -1;
+            for (int k = 0; k < 2; ++k)
+                if (S.a_gen[k] == w.gen && S.a_off[k] == a_off) use = k;
+            if (use < 0) {          // prefetch missed, or this is the first use
+                use = S.a_slot ^ 1;
                 Stopwatch* ta = (sh == 0) ? new Stopwatch(&g_t_aup) : nullptr;
-                std::memcpy(S.bo_a->host_ptr, w.a.data() + a_off, a_chunk);
-                S.bo_a->sync_to_device(a_chunk);
-                S.a_gen = w.gen;
-                S.a_off = a_off;
+                std::memcpy(S.bo_a[use]->host_ptr, w.a.data() + a_off, a_chunk);
+                S.bo_a[use]->sync_to_device(a_chunk);
+                S.a_gen[use] = w.gen;
+                S.a_off[use] = a_off;
                 delete ta;
             }
+            S.a_slot = use;
         });
     };
 
@@ -864,8 +899,8 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
         ctx->pool.run(nsh, [&](int sh) {
             Shard& S = *ctx->shards[sh];
             if (!S.drv.setup_gemm_pipeline(slot, kern->insts.data(), kern->insts.size(),
-                                           *S.bo_a, *S.bo_b[slot], *S.bo_c, kern->cu)) { ok = false; return; }
-            if (!S.drv.submit_gemm_async(slot, *S.bo_a, *S.bo_b[slot], *S.bo_c, &seq[sh])) ok = false;
+                                           *S.bo_a[S.a_slot], *S.bo_b[slot], *S.bo_c, kern->cu)) { ok = false; return; }
+            if (!S.drv.submit_gemm_async(slot, *S.bo_a[S.a_slot], *S.bo_b[slot], *S.bo_c, &seq[sh])) ok = false;
         });
     };
 
@@ -906,11 +941,43 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
         });
     };
 
+    // Fill the other A buffer with the next matmul's weights while this one is
+    // on the device. Best effort: it needs the weight already packed, which is
+    // true from the second prefill onwards, and the same shard count, so the
+    // slice offsets line up. A miss just means the normal upload happens.
+    auto prefetch_next = [&]() {
+        if (!next_wdata) return;
+        auto nit = ctx->wcache.find(next_wdata);
+        if (nit == ctx->wcache.end()) return;
+        const PackedWeight& nw = nit->second;
+        // Fan the prefetch out over the *next* matmul's shard count, not this
+        // one's. Gemma-2 alternates a 4-shard shape with a 3-shard one, and
+        // requiring them to match rejected every other transition -- the
+        // prefetch was covering 30 ms of a 174 ms upload.
+        if (nw.a.empty()) return;
+        const int nsh2 = nw.shards;
+        if (nsh2 <= 0 || nsh2 > (int)ctx->shards.size()) return;
+        const size_t nslice = nw.a.size() / (size_t)nsh2;
+        if (nslice > ctx->cap_a) return;
+        Stopwatch sw(&g_t_apf);
+        ctx->pool.run(nsh2, [&](int sh) {
+            Shard& S = *ctx->shards[sh];
+            const int dst = S.a_slot ^ 1;
+            const size_t off = (size_t)sh * nslice;
+            if (S.a_gen[dst] == nw.gen && S.a_off[dst] == off) return;
+            std::memcpy(S.bo_a[dst]->host_ptr, nw.a.data() + off, nslice);
+            S.bo_a[dst]->sync_to_device(nslice);
+            S.a_gen[dst] = nw.gen;
+            S.a_off[dst] = off;
+        });
+    };
+
     // Software pipeline: stage block i+1 while block i is on the NPU.
     pack_block(0, 0);
     upload(0);
     submit(0);
     if (!ok) return false;
+    prefetch_next();
 
     for (int64_t blk = 0; blk < n_blocks; ++blk) {
         const int slot = (int)(blk & 1);
@@ -926,12 +993,13 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
 }
 
 static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
-                          const ggml_tensor* src1, ggml_tensor* dst) {
+                          const ggml_tensor* src1, ggml_tensor* dst,
+                          const void* next_wdata) {
     GemmJob j;
     j.wsrc = src0; j.wdata = src0->data; j.bsrc = src1; j.dst = dst;
     j.K = src0->ne[0]; j.M = src0->ne[1]; j.N = src1->ne[1]; j.plan_N = j.N;
     j.col = job_col_dense; j.out = job_out_dense;
-    return xdna1_gemm(ctx, j);
+    return xdna1_gemm(ctx, j, next_wdata);
 }
 
 // MUL_MAT_ID: src0 is one weight matrix per expert, src2 routes each token to
@@ -978,7 +1046,14 @@ static bool xdna1_mul_mat_id(xdna1_context* ctx, ggml_tensor* dst) {
         j.admit_key = src0->data;
         j.admit_bytes = (size_t)n_expert * src0->ne[0] * src0->ne[1];
         j.col = job_col_id; j.out = job_out_id;
-        if (!xdna1_gemm(ctx, j)) return false;
+        // The next expert with work is the natural prefetch target.
+        const void* nxt = nullptr;
+        for (int64_t e2 = e + 1; e2 < n_expert; ++e2)
+            if (!bucket[e2].empty()) {
+                nxt = static_cast<const char*>(src0->data) + e2 * src0->nb[2];
+                break;
+            }
+        if (!xdna1_gemm(ctx, j, nxt)) return false;
     }
     return true;
 }
@@ -996,8 +1071,8 @@ static void xdna1_free(ggml_backend_t backend) {
     // counters frozen, since no work reached the device at all.
     if (xdna1_profile()) {
         XDNA1_LOG("profile wall (ms): weight-quant %.0f  act-quant %.0f  B-pack %.0f  "
-                  "dispatch %.0f [B-up %.0f  A-up %.0f  hw %.0f  C-get %.0f]  output %.0f",
-                  g_t_wq, g_t_aq, g_t_bpk, g_t_npu, g_t_bup, g_t_aup, g_t_hw, g_t_cget, g_t_out);
+                  "dispatch %.0f [B-up %.0f  A-up %.0f  A-pre %.0f  hw %.0f  C-get %.0f]  output %.0f",
+                  g_t_wq, g_t_aq, g_t_bpk, g_t_npu, g_t_bup, g_t_aup, g_t_apf, g_t_hw, g_t_cget, g_t_out);
     }
     delete backend;
 }
@@ -1042,7 +1117,15 @@ static enum ggml_status xdna1_graph_compute(ggml_backend_t backend, ggml_cgraph*
             XDNA1_LOG("unsupported op %s reached graph_compute", ggml_op_name(node->op));
             return GGML_STATUS_FAILED;
         }
-        if (!xdna1_mul_mat(ctx, node->src[0], node->src[1], node)) {
+        // The next plain matmul's weight, so its A upload can be overlapped
+        // with this one's dispatches instead of stalling the device.
+        const void* next_wdata = nullptr;
+        for (int j = i + 1; j < cgraph->n_nodes; ++j)
+            if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT) {
+                next_wdata = cgraph->nodes[j]->src[0]->data;
+                break;
+            }
+        if (!xdna1_mul_mat(ctx, node->src[0], node->src[1], node, next_wdata)) {
             XDNA1_LOG("mul_mat failed for %lldx%lld", (long long)node->src[0]->ne[1],
                       (long long)node->src[0]->ne[0]);
             return GGML_STATUS_FAILED;
@@ -1225,17 +1308,25 @@ static bool xdna1_bring_up() {
     // Sized for the largest dispatch the heap allows, since shapes are not
     // known until the model runs.
     // Two B buffers plus A and C must fit one 64 MB device heap.
-    const size_t cap_a = 26ull << 20, cap_b = 12ull << 20, cap_c = 4ull << 20;
+    // Two A buffers plus two B plus C, and the total has to stay where it was
+    // before A was doubled: 2*22 + 2*3 + 4 = 54 MiB of the 64 MB heap. The
+    // remainder is not slack -- registering a compute unit allocates its
+    // instruction and command buffers from the same heap, and at 62 MiB
+    // CONFIG_HWCTX started failing with "failed to register 10 compute units",
+    // which surfaces as matmuls falling back rather than as an allocation
+    // error. B needs only one K column now, so 3 MiB covers K up to 49152.
+    const size_t cap_a = 22ull << 20, cap_b = 3ull << 20, cap_c = 4ull << 20;
     ctx->cap_a = cap_a; ctx->cap_b = cap_b; ctx->cap_c = cap_c;
 
     for (int i = 0; i < want; ++i) {
         auto sh = std::make_unique<Shard>();
         if (!sh->drv.init("/dev/accel/accel0", 1)) break;
-        sh->bo_a    = sh->drv.alloc_bo(cap_a, BoType::Dev);
+        sh->bo_a[0] = sh->drv.alloc_bo(cap_a, BoType::Dev);
+        sh->bo_a[1] = sh->drv.alloc_bo(cap_a, BoType::Dev);
         sh->bo_b[0] = sh->drv.alloc_bo(cap_b, BoType::Dev);
         sh->bo_b[1] = sh->drv.alloc_bo(cap_b, BoType::Dev);
         sh->bo_c    = sh->drv.alloc_bo(cap_c, BoType::Dev);
-        if (!sh->bo_a || !sh->bo_b[0] || !sh->bo_b[1] || !sh->bo_c) break;
+        if (!sh->bo_a[0] || !sh->bo_a[1] || !sh->bo_b[0] || !sh->bo_b[1] || !sh->bo_c) break;
         sh->cstage.resize(cap_c / sizeof(int32_t));
         ctx->shards.push_back(std::move(sh));
     }
@@ -1248,7 +1339,7 @@ static bool xdna1_bring_up() {
 
     ctx->ok = true;
     XDNA1_LOG("ready: %zu hardware contexts, kernels synthesised on demand, "
-              "min_batch=%d, per-context a/b/c = %zu/%zu/%zu MiB",
+              "min_batch=%d, per-context a/b/c = 2x%zu/2x%zu/%zu MiB",
               ctx->shards.size(), ctx->min_batch,
               cap_a >> 20, cap_b >> 20, cap_c >> 20);
     g_ctx = ctx;
