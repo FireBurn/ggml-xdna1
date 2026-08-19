@@ -36,14 +36,38 @@ XDNA1_KERNELS=./kernels-g4 GGML_BACKEND_PATH=./build/lib/libggml-xdna1.so \
 
 | prompt | CPU (8 threads) | XDNA1 | ratio |
 | --: | --: | --: | --: |
-| pp128 | 240.8 t/s | 147.1 t/s | 0.61x |
-| pp256 | 248.0 t/s | 175.1 t/s | 0.71x |
-| pp512 | 236.4 t/s | 196.6 t/s | 0.83x |
-| pp1024 | 232.4 t/s | 192.0 t/s | 0.83x |
+| pp128 | 217 - 241 t/s | 147 - 149 t/s | ~0.65x |
+| pp256 | 219 - 248 t/s | 175 t/s | ~0.75x |
+| pp512 | 226 - 236 t/s | 204 t/s | ~0.88x |
+| pp1024 | 232 t/s | 192 t/s | 0.83x |
 
-NPU figures use `XDNA1_NO_CLFLUSH=1`; without it pp128 is 133.5 t/s. The ratio
-improves with prompt length because the block loop is software-pipelined and a
-short prefill has few blocks to overlap, then plateaus around 0.83x.
+The CPU baseline moves 10% run to run with thermal state, so ranges are given
+where several runs disagree. NPU figures use `XDNA1_NO_CLFLUSH=1`; without it
+pp128 is ~134 t/s.
+
+The ratio improves with prompt length because the block loop is
+software-pipelined and a short prefill has too few blocks to overlap. It
+plateaus near 0.85x -- the NPU does not reach parity with llama.cpp's CPU
+backend on this hardware.
+
+### Would using both at once close it?
+
+When the NPU runs a matmul the CPU idles, and vice versa, so splitting each
+matmul between them is the obvious remaining idea. It was costed rather than
+built:
+
+| | GMAC/s |
+| :-- | --: |
+| NPU, 4 contexts, pp512 | ~690 |
+| hand-written AVX-512 INT8 GEMM, 4 threads | 157 |
+| llama.cpp's own CPU backend (Q4_K, 8 threads) | ~416 |
+
+Adding the CPU would be worth roughly +23%, taking pp512 from ~204 to ~250 t/s
+against a CPU-only 226-236. So it would edge ahead -- but those four threads
+come out of the eight llama.cpp uses for every other operator in the graph, and
+a hand-written INT8 GEMM is about half as fast per core as the Q4_K kernel it
+would displace. The margin is thin enough that it is a judgement call rather
+than an obvious win, and it is not implemented.
 
 `XDNA1_NO_CLFLUSH=1` skips a manual `clflush` that duplicates the driver's own
 `SYNC_BO` cache maintenance. It is worth 15% and has passed every correctness
