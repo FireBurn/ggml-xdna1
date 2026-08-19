@@ -630,3 +630,44 @@ MiB, deliberately no larger than before A was doubled.
 The gate was re-swept afterwards, since it had been calibrated when the
 prologue was still unhidden. 550 GMAC/s remains the best balance: 400 buys
 pp512 1.27x against 1.26x but drops pp128 from 1.03x to 0.95x.
+
+## DMA and compute do not overlap inside the kernel, and that is worth 1.57x
+
+Solving two measurements of the same shape at one and four cores -- same bytes,
+four times the compute rate -- separates the two terms:
+
+```
+2304x2304x64   1 core   2301.3 us     4 cores   878.9 us
+  => compute at four cores  474 us  (717 GMAC/s, 179 per core)
+  => everything else        405 us  (85 us overhead + 6.05 MB at 18.9 GB/s)
+```
+
+Two points cannot distinguish an additive model from an overlapped one, so a
+third and fourth were taken at deliberately different DMA-to-compute ratios:
+
+| shape | additive predicts | overlapped predicts | measured |
+| :-- | --: | --: | --: |
+| 1024 x 8192 | 1314 us | 834 us | **1313.5 us** |
+| 2304 x 2304 | 876 us | 559 us | **862.5 us** |
+| 8192 x 256 | 493 us | 306 us | 400.3 us |
+
+The additive model is exact for the two large shapes. **The shim DMA and the
+vector cores are running one after the other, not at the same time**, even
+though every ObjectFifo is double buffered and the core's acquire/release
+pattern permits the DMA to run a tile ahead.
+
+If they overlapped, a 2304x2304 dispatch would take max(320, 474) + 85 = 559 us
+instead of 862 -- **1.57x** on device time, which is ~45% of a prefill, so
+roughly 20% end to end. That is far larger than anything else left, and larger
+than everything achieved today put together.
+
+It is also the one thing that would unblock the rejected list: the wide
+accumulator lost because single-buffering A stopped its DMA overlapping compute
+-- which only matters if that overlap exists in the first place.
+
+Note the recorded "deeper ObjectFifo buffering (depth 2/3/4/6) -- flat" result
+predates the four-core kernel and is evidence *against* a simple depth problem,
+so the first step is not to raise depths again but to find out where the
+serialisation is: the MemTile hop that splits A four ways, bank conflicts
+between the DMA's writes and the core's reads, or the `zero()` at the head of
+each output group.
