@@ -1045,12 +1045,19 @@ static bool xdna1_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op)
         // Every expert is planned for the mean number of routed columns, and
         // that is the batch size the gate has to judge -- not the token count.
         N = std::max<int64_t>(1, ids->ne[0] * ids->ne[1] / a->ne[2]);
+        // min_batch is deliberately *not* applied per expert here. Routing
+        // divides the batch by n_expert/n_expert_used, so gpt-oss-20b at 256
+        // tokens leaves each expert ~32 columns and every MoE layer would be
+        // excluded before the rate gate ever saw it. The gate is the principled
+        // check -- it already knows a 32-column GEMM is poor value -- so the
+        // floor applies to the routed columns in total.
+        if (ids->ne[0] * ids->ne[1] < ctx->min_batch) return false;
     } else {
         if (a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) return false;
         if (!ggml_is_contiguous(b)) return false;
         N = b->ne[1];
     }
-    if (N < ctx->min_batch) return false;          // decode stays on the CPU
+    if (op->op != GGML_OP_MUL_MAT_ID && N < ctx->min_batch) return false;  // decode stays on the CPU
 
     // M and K no longer have to be multiples of 64: choose_plan() pads both.
     const Plan pl = choose_plan(ctx, M, K, N);
