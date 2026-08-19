@@ -34,9 +34,13 @@ software-pipelined and there is little to overlap.
 ### Model
 
 ```bash
-XDNA1_KERNELS=./kernels-g4 GGML_BACKEND_PATH=./build/lib/libggml-xdna1.so \
-  llama-bench -m gemma-4-E2B-it-Q4_K_M.gguf -p 128 -n 0 -t 8 -r 2
+GGML_BACKEND_PATH=./build/lib/libggml-xdna1.so XDNA1_NO_CLFLUSH=1 \
+  llama-bench -m gemma-4-E2B-it-Q4_K_M.gguf -p 512 -n 0 -t 8 -r 3
 ```
+
+Measure on an idle machine. Every comparison here was invalidated once by
+benchmarking through a package build: the CPU baseline itself had halved, from
+236 to 124 t/s, with the package at 91 C.
 
 Gemma-4-E2B:
 
@@ -49,8 +53,7 @@ Gemma-4-E2B:
 
 Gemma-2-2B at pp512: CPU 236.0 t/s, XDNA1 **310.8 t/s** (**1.32x**).
 
-NPU figures use `XDNA1_NO_CLFLUSH=1`, which is worth ~10%. The CPU baseline
-moves several percent run to run with thermal state.
+NPU figures use `XDNA1_NO_CLFLUSH=1`, which is worth ~10%.
 
 The ratio improves with prompt length because the block loop is
 software-pipelined and a short prefill has too few blocks to overlap; the NPU
