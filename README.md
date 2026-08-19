@@ -42,22 +42,36 @@ Measure on an idle machine. Every comparison here was invalidated once by
 benchmarking through a package build: the CPU baseline itself had halved, from
 236 to 124 t/s, with the package at 91 C.
 
-Gemma-4-E2B:
+All measured on an idle machine, three repetitions, with a CPU run either side
+of every NPU run so drift would show:
 
-| prompt | CPU (8 threads) | XDNA1 | ratio |
-| --: | --: | --: | --: |
-| pp128 | 234.4 t/s | 168.4 t/s | 0.72x |
-| pp256 | 241.6 t/s | 218.8 t/s | 0.91x |
-| pp512 | 234.4 t/s | **269.9 t/s** | **1.15x** |
-| pp1024 | 226.5 t/s | **257.7 t/s** | **1.14x** |
+| model | prompt | CPU (8 threads) | XDNA1 | ratio |
+| :-- | --: | --: | --: | --: |
+| Gemma-2-2B | pp512 | 295.3 t/s | **379.9 t/s** | **1.29x** |
+| Gemma-4-E2B | pp128 | 296.8 t/s | 244.6 t/s | 0.82x |
+| Gemma-4-E2B | pp512 | 291.8 t/s | **347.9 t/s** | **1.19x** |
+| Gemma-4-E2B | pp1024 | 284.6 t/s | **336.3 t/s** | **1.18x** |
+| SmolLM2-135M | pp512 | 2904 t/s | 3017 t/s | 1.04x |
 
-Gemma-2-2B at pp512: CPU 236.0 t/s, XDNA1 **310.8 t/s** (**1.32x**).
+**These CPU baselines are ~25% higher than earlier revisions of this file
+reported** (236 t/s for Gemma-2, 234 for Gemma-4). That is llama.cpp's CPU
+backend getting faster, not a measurement error -- the NPU numbers rose too. Any
+ratio quoted here is only meaningful against the baseline printed beside it.
 
-NPU figures use `XDNA1_NO_CLFLUSH=1`, which is worth ~10%.
+SmolLM2 at 1.04x is the offload gate working rather than the NPU winning: at
+135M parameters no shape is big enough to beat eight CPU cores, so the gate
+declines all of them and the result is the CPU's own number. Before the gate the
+same model measured 0.83x.
 
 The ratio improves with prompt length because the block loop is
 software-pipelined and a short prefill has too few blocks to overlap; the NPU
-only pulls ahead once there are enough.
+only pulls ahead once there are enough. **pp128 is still a loss** and the gate
+does not currently catch it: at 128 tokens no shape wins, and a sweep shows only
+a threshold high enough to decline every one of them reaches parity
+(`XDNA1_CPU_GMACS=800` gives 0.99x there, at the cost of the pp512 win). The
+gate's cost model has no term for the pipeline's un-overlapped prologue, so its
+dependence on batch size is too shallow to separate the two cases with one
+number. That is the clearest open item.
 
 `XDNA1_NO_CLFLUSH=1` skips a manual `clflush` that duplicates the driver's own
 `SYNC_BO` cache maintenance. It is worth 15% and has passed every correctness

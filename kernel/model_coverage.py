@@ -24,7 +24,7 @@ from collections import Counter
 TILE=64; SHARDS=4; CAP_A=26<<20; CAP_B=12<<20; CAP_C=4<<20
 BW=19.1e9; MACC=242e9; OVH=85.3e-6; CU=97e-6
 DERATE=float(os.environ.get("DERATE","2.8"))
-CPU=float(os.environ.get("CPU_GMACS","300"))*1e9
+CPU=float(os.environ.get("CPU_GMACS","600"))*1e9
 N=int(os.environ.get("N","512"))
 # NOPAD=1 applies the pre-padding eligibility rules, for measuring what the
 # padding actually bought: K had to be a multiple of 256 outright and a shard's

@@ -236,20 +236,28 @@ struct xdna1_context {
     // CPU for the life of the process. XDNA1_CACHE_MB sets a hard ceiling;
     // otherwise entries are admitted while MemAvailable stays above the
     // reserve, which adapts to whatever else is running.
-    // Cost-model calibration, from three models whose outcome was measured
-    // end to end on this part (Ryzen 9 8945HS, 8 threads, Q4_K_M, pp512):
+    // Cost-model calibration. Swept directly against llama-bench on an idle
+    // machine (Ryzen 9 8945HS, 8 threads, Gemma-4-E2B Q4_K_M), rather than
+    // reasoned about -- the first attempt at deriving it from the CPU's
+    // effective MAC rate was wrong in both directions:
     //
-    //   SmolLM2-135M  0.83x  shapes predict 22, 64, 147, 150 GMAC/s
-    //   Gemma-4-E2B   1.15x  shapes predict 69, 78, 370, 419, 673, 794
-    //   Gemma-2-2B    1.37x  shapes predict 356, 445, 525, 679, 832
+    //   gate     pp128            pp512            pp1024
+    //   300      215.5  0.72x     326.1  1.11x     315.7  1.10x
+    //   600      243.3  0.82x     347.9  1.19x     336.3  1.18x
+    //   700        --             316.7  1.09x     307.9  1.08x
+    //   800      296.8  0.99x     295.7  1.01x     288.1  1.01x
+    //   CPU      298.3            291.8            284.6
     //
-    // The populations separate: everything in the model that lost predicts
-    // <= 150, everything carrying real work in the two that won predicts
-    // >= 356. 300 GMAC/s sits in that gap. It is a threshold read off measured
-    // outcomes, not a derivation -- neither it nor the derate travels to
-    // another part or another thread count, hence the overrides.
+    // 600 is the optimum for prompts long enough to be worth offloading, and
+    // declining the marginal shapes is worth more than running them: it beats
+    // 300 by 7% at pp512. Short prompts are a different story -- at pp128 no
+    // shape wins, and only a gate high enough to decline every one of them
+    // reaches parity. That is the un-overlapped prologue of the block pipeline,
+    // which this model does not represent; its N-dependence is too shallow to
+    // separate the two cases with one number. Set XDNA1_CPU_GMACS=800 if short
+    // prompts are what matters.
     double derate = 2.8;
-    double cpu_mac_rate = 300e9;
+    double cpu_mac_rate = 600e9;
     bool   force = false;               // XDNA1_FORCE: offload regardless
 
     size_t cache_budget = 0;              // 0 = follow MemAvailable instead
