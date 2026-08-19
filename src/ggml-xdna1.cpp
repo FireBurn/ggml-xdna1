@@ -427,20 +427,26 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
     bool ok = true;
 
     // Pack one B block for the given N-block into ctx->bblock[slot].
+    // Packing is a gather over K-tiles writing disjoint destinations, so it
+    // splits across the shard pool rather than running alone on the calling
+    // thread while the other threads wait.
     auto pack_block = [&](int64_t blk, int slot) {
         Stopwatch sw(&g_t_bpk);
         const size_t kspan = (size_t)part.kt() * TILE * TILE;
         const int n_valid = (int)std::min<int64_t>(TILE, N - blk * TILE);
         auto& bb = ctx->bblock[slot];
         bb.assign(kspan, 0);
-        for (int kt = 0; kt < part.kt(); ++kt) {
-            int8_t* tile = bb.data() + (size_t)kt * TILE * TILE;
-            const int64_t kbase = kt * TILE;
-            for (int n = 0; n < n_valid; ++n) {
-                const int8_t* col = ctx->q8.data() + (size_t)(blk * TILE + n) * K + kbase;
-                for (int k = 0; k < TILE; ++k) tile[tile_off_b(k, n)] = col[k];
+        const int n_kt = part.kt();
+        ctx->pool.run(nsh, [&](int t) {
+            for (int kt = t; kt < n_kt; kt += nsh) {
+                int8_t* tile = bb.data() + (size_t)kt * TILE * TILE;
+                const int64_t kbase = kt * TILE;
+                for (int n = 0; n < n_valid; ++n) {
+                    const int8_t* col = ctx->q8.data() + (size_t)(blk * TILE + n) * K + kbase;
+                    for (int k = 0; k < TILE; ++k) tile[tile_off_b(k, n)] = col[k];
+                }
             }
-        }
+        });
     };
 
     // Upload B (and A on first use) for a block. Safe to run while another
@@ -493,11 +499,12 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
         });
     };
 
+    // Each shard owns a disjoint row range of dst, so scaling parallelises too.
     auto scale_out = [&](int64_t blk) {
         Stopwatch sw(&g_t_out);
         const int n_valid = (int)std::min<int64_t>(TILE, N - blk * TILE);
         const int mt_shard = (int)(Mw / TILE);
-        for (int sh = 0; sh < nsh; ++sh) {
+        ctx->pool.run(nsh, [&](int sh) {
             const int32_t* c = ctx->shards[sh]->cstage.data();
             const int64_t m_base = (int64_t)sh * Mw;
             for (int n = 0; n < n_valid; ++n) {
@@ -512,7 +519,7 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
                         o[m] = (float)tile[tile_off_c(m, n)] * sa[m] * sb;
                 }
             }
-        }
+        });
     };
 
     // Software pipeline: stage block i+1 while block i is on the NPU.
