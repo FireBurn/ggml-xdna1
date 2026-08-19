@@ -584,3 +584,49 @@ The device is DMA-bound but *latency*-bound within that, not
 bandwidth-bound. Anything that idles a DMA queue to save traffic will lose,
 and the remaining device time is not reachable by rearranging the dataflow the
 64 KB core allows.
+
+
+## Prefetching weights: the ceiling was real and most of it was collectable
+
+Every host optimisation before this one converted to wall clock at about 15%,
+because the device was saturated and saved host time simply became more waiting.
+The A upload is different: it sits in each matmul's *prologue*, before any block
+has been submitted, so the device is idle for the whole of it. Skipping it
+outright -- wrong results, timing only -- put a number on that:
+
+```
+Gemma-2-2B pp512   normal 391 t/s   A upload skipped 423 t/s     +8.2%
+```
+
+Collecting it needed two things that were not true earlier in the day. The shim
+B replay had cut the B buffers from 12 MiB to a single K column, which freed
+enough of the 64 MB heap for a second 22 MiB A buffer. And the prefetch needs to
+know which weight comes next.
+
+Graph lookahead is not enough for that. `ggml_backend_sched` splits the graph
+wherever a CPU op intervenes, and an FFN's matmuls are separated by elementwise
+work, so a split frequently contains a single matmul with no next node to point
+at. With lookahead alone the prefetch covered 30 ms of a 174 ms upload. The
+sequence of weights is identical on every prefill, so the backend now records
+which weight followed which and uses that from the second prefill onwards --
+after which the prefetch covers nearly all of it.
+
+```
+Gemma-2-2B   pp512   396.6 -> 410.7   1.35x -> 1.41x
+Gemma-4-E2B  pp1024  340.1 -> 352.8   1.19x -> 1.25x
+Gemma-4-E2B  pp128   276.3 -> 303.0   0.95x -> 1.04x
+```
+
+pp128 is a win for the first time; it was 0.72x that morning.
+
+One trap worth recording. Sizing the two A buffers at 23 MiB took the heap to
+62 of 64 MB, and `CONFIG_HWCTX` then failed with "failed to register 10 compute
+units" -- registering a compute unit allocates its instruction and command
+buffers from the same heap. The symptom is not an allocation error but matmuls
+silently falling back, and in `test-backend-ops` it showed up as 349/1245 with
+every case passing when run on its own. The split is now 2*22 + 2*3 + 4 = 54
+MiB, deliberately no larger than before A was doubled.
+
+The gate was re-swept afterwards, since it had been calibrated when the
+prologue was still unhidden. 550 GMAC/s remains the best balance: 400 buys
+pp512 1.27x against 1.26x but drops pp128 from 1.03x to 0.95x.

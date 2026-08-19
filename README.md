@@ -17,17 +17,17 @@ machine it was measured on. Nothing here is estimated.
 | Multi-kernel registration, one CU per GEMM shape | working |
 | Work split across all four NPU columns | working, 4.05x |
 | Four core tiles per column, via the MemTile | working, 2.3x |
+| B replayed by the shim, weights prefetched | working |
 | GGML backend plugin (`libggml-xdna1.so`) | working, correct |
 | `MUL_MAT` conformance vs the CPU reference | 365/365 |
 | `MUL_MAT_ID` (MoE) conformance | 872/872 |
 | Arbitrary M and K, by zero padding | working |
-| Prefill speed vs llama.cpp's CPU backend | 0.72x (pp128) to 1.32x (pp512) |
+| Prefill speed vs llama.cpp's CPU backend | 1.04x (pp128) to 1.41x (pp512) |
 
-**Gemma-4-E2B and Gemma-2-2B run end to end on the NPU, produce output
-token-for-token identical to the CPU backend at `--temp 0`, and are faster than
-it at realistic prompt lengths** -- 1.15x on Gemma-4 and 1.32x on Gemma-2 at
-pp512. Short prompts are still slower, because the block loop is
-software-pipelined and there is little to overlap.
+**Gemma-4-E2B and Gemma-2-2B run end to end on the NPU and are faster than the
+CPU backend at every prompt length measured** -- 1.25x on Gemma-4 and 1.41x on
+Gemma-2 at pp512, and 1.04x even at pp128, which was 0.72x before the weight
+prefetch. Generation is unchanged by design; see "Running a model".
 
 ## Running a model
 
@@ -115,11 +115,11 @@ of every NPU run so drift would show:
 
 | model | prompt | CPU (8 threads) | XDNA1 | ratio |
 | :-- | --: | --: | --: | --: |
-| Gemma-2-2B | pp512 | 293.4 t/s | **393.7 t/s** | **1.34x** |
-| Gemma-4-E2B | pp512 | 291.2 t/s | **357.7 t/s** | **1.23x** |
-| Gemma-4-E2B | pp1024 | 285.7 t/s | **340.1 t/s** | **1.19x** |
-| SmolLM2-135M | pp512 | 2906 t/s | 3022 t/s | 1.04x |
-| Gemma-4-E2B | pp128 | 292.0 t/s | 276.3 t/s | 0.95x |
+| Gemma-2-2B | pp512 | 292.1 t/s | **410.7 t/s** | **1.41x** |
+| Gemma-4-E2B | pp512 | 291.0 t/s | **362.5 t/s** | **1.25x** |
+| Gemma-4-E2B | pp1024 | 282.6 t/s | **352.8 t/s** | **1.25x** |
+| Gemma-4-E2B | pp128 | 291.0 t/s | **303.0 t/s** | **1.04x** |
+| SmolLM2-135M | pp512 | 2825 t/s | 2977 t/s | 1.05x |
 
 **These CPU baselines are ~25% higher than earlier revisions of this file
 reported** (236 t/s for Gemma-2, 234 for Gemma-4). That is llama.cpp's CPU
@@ -133,17 +133,16 @@ same model measured 0.83x.
 
 The ratio improves with prompt length because the block loop is
 software-pipelined and a short prefill has too few blocks to overlap; the NPU
-only pulls ahead once there are enough. pp128 was 0.72x when this started and
-is 0.93x now; raising `XDNA1_CPU_GMACS` towards 620 trades the long-prompt win
-for parity there.
+only pulls ahead once there are enough. **pp128 was 0.72x when this started and
+is 1.04x now**, so every prompt length measured is a win.
 
-Two things got it most of the way. The cost model now charges `n_blocks + 1`
-blocks rather than `n_blocks`, because the first block's pack and upload hide
-behind nothing and the last block's output scaling has no successor to overlap
-with -- one block of un-overlapped work per matmul however long the prompt,
-which is what short prompts cannot amortise. And `supports_op` no longer varies
-its answer with batch size; see Known issues, because that one was worth 34% on
-its own.
+Three things got it there. `supports_op` no longer varies its answer with batch
+size -- see Known issues, that one was worth 34% on its own. The cost model
+charges `n_blocks + 1` blocks rather than `n_blocks`, because the first block's
+pack and upload hide behind nothing and the last block's output scaling has no
+successor, which is the per-matmul cost a short prompt cannot amortise. And the
+next matmul's weights are now uploaded while the current one is still on the
+device, which removed that cost rather than merely pricing it.
 
 The manual `clflush` duplicates the cache maintenance `SYNC_BO` already
 performs, and skipping it is worth ~10%. It was opt-in while the only evidence
