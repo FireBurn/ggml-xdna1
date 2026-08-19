@@ -776,3 +776,46 @@ structural element not yet ruled out.
 
 Also confirmed: the shim has **16 shared buffer descriptors**, which is the
 budget the `repeat_count` experiment ran out of at seven groups.
+
+## The MemTile is eliminated too, and a better candidate appears
+
+The one-core kernel feeds A straight from the shim to the core with no MemTile
+hop at all. Decomposed with the corrected constants it is just as additive as
+the four-core one, and the per-core compute rate is identical:
+
+```
+1 core   DMA  830 us + compute 1386 us + 85 = 2301.3   246 GMAC/s per core
+4 cores  DMA  448 us + compute  346 us + 85 =  878.9   245 GMAC/s per core
+```
+
+So the serialisation does not need a MemTile. Banks, buffer depth and the
+MemTile hop are all eliminated as causes.
+
+The additive model was also confirmed independently by the wide accumulator:
+halving A per unit work should save 5.31 MB at 13.5 GB/s = 393 us per
+equivalent dispatch pair, and the measured saving is 413 us. Bytes really do
+come off the clock one for one.
+
+**A better candidate for the 56% compute rate.** The core has two load units,
+and the MMUL reads A and B every cycle. The allocator puts them in the *same*
+bank:
+
+```
+bank 3   in_a_cons_buff_0 (53248)   in_b_cons_buff_0 (49152)
+bank 0   in_a_cons_buff_1 (5120)    in_b_cons_buff_1 (1024)
+```
+
+It has optimised for DMA-versus-core separation -- the ping-pong halves are in
+different banks, which is right -- but AGUA and AGUB then contend on every
+cycle, and AM020 is explicit that the loser is "stalled for one cycle". Two load
+units serialised into one gives half the load bandwidth, and 245 of 435 GMAC/s
+is 56%.
+
+The layout is identical in the one-core kernel, which measures the same rate.
+That is consistent rather than conclusive; the test is to place A and B in
+different banks and see whether the compute term moves. With C occupying two
+full banks (16 KB each) only two banks remain for the four 4 KB operand
+buffers, so the placement to try is a0/b0 split across the two, with a1/b1
+crossed over.
+
+Worth up to 1.7x on the compute term, which is 40% of a dispatch.
