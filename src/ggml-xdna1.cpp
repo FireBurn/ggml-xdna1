@@ -620,6 +620,7 @@ static bool xdna1_gemm(xdna1_context* ctx, const GemmJob& job) {
     if (it != ctx->wcache.end()) {
         const PackedWeight& c = it->second;
         pl = Plan{ c.shards, c.cores, c.Mw, c.Kp, 0.0 };
+        pl.rate = predicted_rate(ctx, M, K, N, pl);   // for the profile line only
     } else {
         pl = choose_plan(ctx, M, K, job.plan_N);
         if (!pl.valid()) return false;
