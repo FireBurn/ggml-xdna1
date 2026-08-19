@@ -73,10 +73,14 @@ gate's cost model has no term for the pipeline's un-overlapped prologue, so its
 dependence on batch size is too shallow to separate the two cases with one
 number. That is the clearest open item.
 
-`XDNA1_NO_CLFLUSH=1` skips a manual `clflush` that duplicates the driver's own
-`SYNC_BO` cache maintenance. It is worth 15% and has passed every correctness
-check here, but it is opt-in: three clean runs are not proof that a coherency
-operation is redundant, and the failure mode is silent wrong answers.
+The manual `clflush` duplicates the cache maintenance `SYNC_BO` already
+performs, and skipping it is worth ~10%. It was opt-in while the only evidence
+was a handful of clean benchmark runs -- three of those are not proof that a
+coherency operation is redundant. It is the default now because the whole
+conformance suite passes without it, 1245/1245, both `MUL_MAT` and
+`MUL_MAT_ID`, across every quantisation type. `XDNA1_CLFLUSH=1` puts it back;
+the escape hatch stays because if this is ever wrong on some other part the
+failure mode is silent wrong answers rather than a crash.
 
 Decode is deliberately left on the CPU: `supports_op()` rejects any matmul with
 fewer than `XDNA1_MIN_BATCH` (default 64) columns. The NPU needs INT8 weights
@@ -200,7 +204,7 @@ MiB with the NPU). That is bounded, not unbounded -- see `XDNA1_CACHE_MB`.
 | `XDNA1_CACHE_MB` | hard ceiling on the packed weight cache |
 | `XDNA1_CACHE_RESERVE_MB` | memory to leave free when sizing that ceiling (default 2048) |
 | `XDNA1_CONTEXTS` | hardware contexts to open (default 4, one per column) |
-| `XDNA1_NO_CLFLUSH` | skip cache maintenance around DMA -- see Known issues |
+| `XDNA1_CLFLUSH` | restore the manual clflush around DMA (off by default) |
 | `XDNA1_HEAP_MB` | device heap size (default 64) |
 | `XDNA1_PROFILE` | print where prefill time goes, and every planning decision |
 

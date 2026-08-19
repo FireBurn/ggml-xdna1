@@ -150,9 +150,20 @@ inline void clflush_range(const void* base, size_t len) {
 
 } // anonymous namespace
 
+// The manual clflush duplicates the cache maintenance SYNC_BO already performs,
+// and skipping it is worth about 10%. It was opt-in while the only evidence was
+// a handful of clean benchmark runs; it is now the default because the whole of
+// llama.cpp's conformance suite passes without it (1245/1245, MUL_MAT and
+// MUL_MAT_ID, every quantisation type). Set XDNA1_CLFLUSH=1 to put it back --
+// the failure mode if this is ever wrong on some other part is silent wrong
+// answers, not a crash, so the escape hatch stays.
+static bool want_clflush() {
+    static const bool want = getenv("XDNA1_CLFLUSH") != nullptr;
+    return want;
+}
+
 void BufferObject::sync_to_device(size_t sz) {
-    static const bool skip_flush = getenv("XDNA1_NO_CLFLUSH") != nullptr;
-    if (!skip_flush && (type == BoType::Dev || type == BoType::DevHeap)) {
+    if (want_clflush() && (type == BoType::Dev || type == BoType::DevHeap)) {
         clflush_range(host_ptr, sz ? sz : size);
     }
     amdxdna_drm_sync_bo sbo = {};
@@ -164,8 +175,7 @@ void BufferObject::sync_to_device(size_t sz) {
 }
 
 void BufferObject::sync_from_device(size_t sz) {
-    static const bool skip_flush = getenv("XDNA1_NO_CLFLUSH") != nullptr;
-    if (!skip_flush && (type == BoType::Dev || type == BoType::DevHeap)) {
+    if (want_clflush() && (type == BoType::Dev || type == BoType::DevHeap)) {
         clflush_range(host_ptr, sz ? sz : size);
     }
     amdxdna_drm_sync_bo sbo = {};
