@@ -16,14 +16,15 @@ machine it was measured on. Nothing here is estimated.
 | AIE2 INT8 GEMM kernel with real K-accumulation | working, verified vs CPU |
 | Multi-kernel registration, one CU per GEMM shape | working |
 | Work split across all four NPU columns | working, 4.05x |
+| Four core tiles per column, via the MemTile | working, 2.3x |
 | GGML backend plugin (`libggml-xdna1.so`) | working, correct |
-| Prefill speed vs llama.cpp's CPU backend | 0.61x (pp128) to 0.83x (pp512+) |
+| Prefill speed vs llama.cpp's CPU backend | 0.72x (pp128) to 1.32x (pp512) |
 
-**Gemma-4-E2B runs end to end on the NPU and produces output token-for-token
-identical to the CPU backend at `--temp 0`, at 0.61x to 0.83x of CPU prefill
-depending on prompt length.** It is a correct foundation that is still slower
-than the CPU, with the remaining gap measured and attributed rather than
-guessed at.
+**Gemma-4-E2B and Gemma-2-2B run end to end on the NPU, produce output
+token-for-token identical to the CPU backend at `--temp 0`, and are faster than
+it at realistic prompt lengths** -- 1.15x on Gemma-4 and 1.32x on Gemma-2 at
+pp512. Short prompts are still slower, because the block loop is
+software-pipelined and there is little to overlap.
 
 ## Results
 
@@ -34,40 +35,23 @@ XDNA1_KERNELS=./kernels-g4 GGML_BACKEND_PATH=./build/lib/libggml-xdna1.so \
   llama-bench -m gemma-4-E2B-it-Q4_K_M.gguf -p 128 -n 0 -t 8 -r 2
 ```
 
+Gemma-4-E2B:
+
 | prompt | CPU (8 threads) | XDNA1 | ratio |
 | --: | --: | --: | --: |
-| pp128 | 217 - 241 t/s | 147 - 149 t/s | ~0.65x |
-| pp256 | 219 - 248 t/s | 175 t/s | ~0.75x |
-| pp512 | 226 - 236 t/s | 204 t/s | ~0.88x |
-| pp1024 | 232 t/s | 192 t/s | 0.83x |
+| pp128 | 234.4 t/s | 168.4 t/s | 0.72x |
+| pp256 | 241.6 t/s | 218.8 t/s | 0.91x |
+| pp512 | 234.4 t/s | **269.9 t/s** | **1.15x** |
+| pp1024 | 226.5 t/s | **257.7 t/s** | **1.14x** |
 
-The CPU baseline moves 10% run to run with thermal state, so ranges are given
-where several runs disagree. NPU figures use `XDNA1_NO_CLFLUSH=1`; without it
-pp128 is ~134 t/s.
+Gemma-2-2B at pp512: CPU 236.0 t/s, XDNA1 **310.8 t/s** (**1.32x**).
+
+NPU figures use `XDNA1_NO_CLFLUSH=1`, which is worth ~10%. The CPU baseline
+moves several percent run to run with thermal state.
 
 The ratio improves with prompt length because the block loop is
-software-pipelined and a short prefill has too few blocks to overlap. It
-plateaus near 0.85x -- the NPU does not reach parity with llama.cpp's CPU
-backend on this hardware.
-
-### Would using both at once close it?
-
-When the NPU runs a matmul the CPU idles, and vice versa, so splitting each
-matmul between them is the obvious remaining idea. It was costed rather than
-built:
-
-| | GMAC/s |
-| :-- | --: |
-| NPU, 4 contexts, pp512 | ~690 |
-| hand-written AVX-512 INT8 GEMM, 4 threads | 157 |
-| llama.cpp's own CPU backend (Q4_K, 8 threads) | ~416 |
-
-Adding the CPU would be worth roughly +23%, taking pp512 from ~204 to ~250 t/s
-against a CPU-only 226-236. So it would edge ahead -- but those four threads
-come out of the eight llama.cpp uses for every other operator in the graph, and
-a hand-written INT8 GEMM is about half as fast per core as the Q4_K kernel it
-would displace. The margin is thin enough that it is a judgement call rather
-than an obvious win, and it is not implemented.
+software-pipelined and a short prefill has too few blocks to overlap; the NPU
+only pulls ahead once there are enough.
 
 `XDNA1_NO_CLFLUSH=1` skips a manual `clflush` that duplicates the driver's own
 `SYNC_BO` cache maintenance. It is worth 15% and has passed every correctness
