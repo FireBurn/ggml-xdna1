@@ -866,3 +866,27 @@ off. The buffers to move are 4 KB each and two banks are free of C, so a layout
 with a0/b1 in one bank and a1/b0 in the other is expressible; that separates the
 two load units on every cycle while leaving one DMA-versus-core collision per
 bank, which is the trade worth measuring.
+
+### Gate re-swept after the wide accumulator: 550 still right
+
+```
+             pp128            pp512
+CPU          297.8            292.6
+gate 400     258.0  0.87x     389.2  1.33x
+gate 550     287.4  0.97x     394.8  1.35x
+gate 700     310.3  1.04x     341.7  1.17x
+gate 850     293.0  0.98x     289.2  0.99x
+```
+
+550 remains the best balance and stays the default. Worth noting that pp128
+slipped from 1.04x to 0.97x when the wide accumulator landed, and the reason is
+structural: a dispatch now covers 128 columns, so a 128-token prompt is a
+*single* block and the software pipeline has nothing to overlap at all. The
+cost model charges `n_blocks + 1` and therefore does price it -- nt=2 is charged
+2 blocks against nt=1's 3 half-sized ones -- but evidently not heavily enough
+to make it prefer nt=1 there.
+
+The obvious refinement is to let the model know that the un-overlapped block is
+a *whole* block when n_blocks is 1, rather than the marginal one it assumes.
+Anyone tuning short-prompt behaviour should start there rather than with the
+threshold, which is now well characterised at both ends.
