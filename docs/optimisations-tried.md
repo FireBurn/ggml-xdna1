@@ -819,3 +819,33 @@ buffers, so the placement to try is a0/b0 split across the two, with a1/b1
 crossed over.
 
 Worth up to 1.7x on the compute term, which is 40% of a dispatch.
+
+### First attempt at separating A and B: inconclusive
+
+`Worker(allocation_scheme=...)` is the only placement lever IRON exposes, with
+two settings. Neither separates A from B:
+
+```
+bank-aware (default)        basic-sequential
+  bank 3  a_buff_0            bank 2  a_buff_0
+          b_buff_0                    a_buff_1
+  bank 0  a_buff_1                    b_buff_0
+          b_buff_1                    b_buff_1
+  bank 1  c_buff_0            bank 0  c_buff_0
+  bank 2  c_buff_1            bank 1  c_buff_1
+```
+
+`bank-aware` separates the ping-pong halves but keeps A and B together;
+`basic-sequential` puts all four operand buffers in one bank, which is worse on
+paper. They time the same: 855.9 us against 862-879.
+
+That the sequential layout is not *worse* is itself mildly against the
+hypothesis -- it adds DMA-versus-core contention on top and costs nothing --
+but neither layout tests the actual question, because in both of them AGUA and
+AGUB still contend. Answering it needs explicit addresses: the buffers carry
+`address` and `mem_bank` attributes in `input_with_addresses.mlir`, so the test
+is to rewrite those and compile from the edited MLIR rather than from IRON.
+
+(Note: the stale `b_plain` kernel directory now fails test-gemm. That is not a
+regression -- it predates the shim B replay and expects a replicated B stream,
+which the host no longer produces. Synthesised kernels pass at nt=1 and nt=2.)

@@ -101,9 +101,15 @@ def build(M, K, N, NC, outdir, verbose=True, stage_b=False, tap_b=False, nt=1,
                 a_in.release(1)
             c_out.release(nt)
 
+    # 'bank-aware' (the default) separates the ping-pong halves across banks,
+    # which is right for DMA-versus-core contention but leaves A and B sharing a
+    # bank -- and the core's two load units read both every cycle.
+    import os as _os
+    _sch = _os.environ.get("XDNA1_ALLOC")
     workers = [Worker(core_body,
                       fn_args=[a_parts[i].cons(), of_b.cons(), c_parts[i].prod(), matmul, zero],
-                      tile=Tile(0, 2 + i))
+                      tile=Tile(0, 2 + i),
+                      **({"allocation_scheme": _sch} if _sch else {}))
                for i in range(NC)]
 
     a_len = groups * n_kt * NC * T * T
