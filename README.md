@@ -165,9 +165,10 @@ dispatch, and offloading them would gain nothing.
 
 What is *not* covered, and is not a weight: the attention matmuls (Q·Kᵀ and
 ·V) are 3-D, one batch per head, with both operands activations, so there is
-nothing to cache and they are rejected by `supports_op`. They are ~3% of prefill
-MACs at 512 tokens but grow with the square of context, so they are the next
-real target, not the vocabulary.
+nothing to cache and they are rejected by `supports_op`. They grow with the square of
+context while the weight matmuls grow linearly, so on Gemma-2-2B they are 2.6%
+of prefill MACs at 512 tokens, 9.7% at 2048 and 17.7% at 4096. That -- not the
+vocabulary -- is the next real target.
 
 One real cost remains: **the packed INT8 weight cache costs one byte per
 parameter**, against roughly half that for Q4_K_M, so offloading a model roughly
