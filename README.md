@@ -35,8 +35,14 @@ XDNA1_KERNELS=./kernels-g4 GGML_BACKEND_PATH=./build/lib/libggml-xdna1.so \
 
 | backend | pp128 |
 | :-- | --: |
-| CPU (8 threads) | ~234 t/s |
-| XDNA1 (4 contexts, all 12 shapes offloaded) | 115.1 t/s |
+| CPU (8 threads) | 214.9 t/s |
+| XDNA1 (4 contexts) | 117.5 t/s |
+| XDNA1 with `XDNA1_NO_CLFLUSH=1` | 135.3 t/s |
+
+`XDNA1_NO_CLFLUSH=1` skips a manual `clflush` that duplicates the driver's own
+`SYNC_BO` cache maintenance. It is worth 15% and has passed every correctness
+check here, but it is opt-in: three clean runs are not proof that a coherency
+operation is redundant, and the failure mode is silent wrong answers.
 
 Decode is deliberately left on the CPU: `supports_op()` rejects any matmul with
 fewer than `XDNA1_MIN_BATCH` (default 64) columns. The NPU needs INT8 weights

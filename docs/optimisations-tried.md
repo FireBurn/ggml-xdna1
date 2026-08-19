@@ -95,6 +95,34 @@ K-accumulation and padding (K values here are 256 through 12288). At ~85 us of
 fixed overhead per extra dispatch that trade looks unlikely to pay, but it has
 not been measured.
 
+## 7. Balancing kernel M against dispatch count
+
+B is uploaded once per (shard, N-block) and reused across M-chunks, so its cost
+scales with the kernel's M while the dispatch count scales inversely. A cost
+model suggested splitting M would win. It does shrink the B upload -- 395 ms to
+133 ms -- but the weight upload and submit count are *per dispatch*, and both
+grew more:
+
+| assumed submit overhead | pp128 |
+| --: | --: |
+| 85 us (aggressive splitting) | 124.4 t/s |
+| 300 us | 127.9 t/s |
+| 1000 us | 128.5 t/s |
+| effectively never split | 128.8 t/s |
+
+The optimum is one dispatch per shard, i.e. no splitting at all.
+
+## 8. Skipping the manual cache flush (a real, opt-in win)
+
+`sync_to_device()` does a `clflush` over the whole buffer *and* a `SYNC_BO`
+ioctl, which is the driver's own cache-maintenance call. Skipping the manual
+flush is worth **15%** -- 117.5 to 135.3 t/s -- and every kernel test passes and
+three independent generations stay token-for-token identical to the CPU.
+
+It is nevertheless **opt-in** via `XDNA1_NO_CLFLUSH=1`, not the default. Three
+clean runs are not enough to conclude a coherency operation is redundant, and
+the failure mode is silent wrong answers rather than a crash.
+
 ## What this means
 
 The kernel is bound by **pipeline depth, not DMA volume**. All three attempts

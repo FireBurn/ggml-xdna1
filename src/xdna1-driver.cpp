@@ -151,7 +151,8 @@ inline void clflush_range(const void* base, size_t len) {
 } // anonymous namespace
 
 void BufferObject::sync_to_device(size_t sz) {
-    if (type == BoType::Dev || type == BoType::DevHeap) {
+    static const bool skip_flush = getenv("XDNA1_NO_CLFLUSH") != nullptr;
+    if (!skip_flush && (type == BoType::Dev || type == BoType::DevHeap)) {
         clflush_range(host_ptr, sz ? sz : size);
     }
     amdxdna_drm_sync_bo sbo = {};
@@ -163,7 +164,8 @@ void BufferObject::sync_to_device(size_t sz) {
 }
 
 void BufferObject::sync_from_device(size_t sz) {
-    if (type == BoType::Dev || type == BoType::DevHeap) {
+    static const bool skip_flush = getenv("XDNA1_NO_CLFLUSH") != nullptr;
+    if (!skip_flush && (type == BoType::Dev || type == BoType::DevHeap)) {
         clflush_range(host_ptr, sz ? sz : size);
     }
     amdxdna_drm_sync_bo sbo = {};

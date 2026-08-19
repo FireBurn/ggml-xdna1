@@ -40,6 +40,7 @@ using namespace ggml_xdna1;
 // Set XDNA1_PROFILE=1 to print where mul_mat time goes.
 static bool xdna1_profile() { static bool p = getenv("XDNA1_PROFILE") != nullptr; return p; }
 static double g_t_wq = 0, g_t_aq = 0, g_t_acp = 0, g_t_bpk = 0, g_t_npu = 0, g_t_out = 0;
+static double g_t_bup = 0, g_t_hw = 0, g_t_aup = 0, g_t_cget = 0;
 // Sinks are only ever written from the calling thread; phases that fan out to
 // the pool are timed around the whole pool.run() call, giving wall time.
 struct Stopwatch {
@@ -182,6 +183,10 @@ bool dispatch_fits(const xdna1_context* ctx, int64_t M, int64_t K) {
     return a <= ctx->cap_a && b <= ctx->cap_b && c <= ctx->cap_c;
 }
 
+// Splitting a shard's M across several dispatches was measured and always
+// loses: it shrinks the B upload (which is per matmul) but multiplies the
+// weight upload and the submit count, which are per dispatch. One dispatch per
+// shard it is.
 const Kernel* find_kernel(const xdna1_context* ctx, int64_t M, int64_t K) {
     for (const auto& k : ctx->kernels) if (k.M == M && k.K == K) return &k;
     return nullptr;
@@ -351,8 +356,7 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
     const int64_t Mw = M / nsh;                      // rows per shard
     const Kernel* kern = ensure_kernel(ctx, Mw, K);
     if (!kern) return false;
-    const int64_t chunks = 1;                        // one dispatch covers the shard
-    const int64_t Mk = Mw;
+    const int64_t Mk = Mw, chunks = 1;
 
     GemmShape full{ (int)M,  (int)K, TILE };         // packing layout for the weight
     GemmShape part{ (int)Mk, (int)K, TILE };         // what one dispatch covers
@@ -442,11 +446,13 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
         ctx->pool.run(nsh, [&](int sh) {
             Shard& S = *ctx->shards[sh];
 
+            Stopwatch* tb = (sh == 0) ? new Stopwatch(&g_t_bup) : nullptr;
             int8_t* bdst = static_cast<int8_t*>(S.bo_b->host_ptr);
             const size_t reps = kern->b_elems / kspan;   // 1 when B is MemTile-staged
             for (size_t r = 0; r < reps; ++r)
                 std::memcpy(bdst + r * kspan, ctx->bblock.data(), kspan);
             S.bo_b->sync_to_device(kern->b_elems);
+            delete tb;
 
             // The kernel covers Mk rows; the shard covers Mw, so walk the
             // chunks. Staging B costs BD IDs in proportion to the kernel's M,
@@ -457,8 +463,10 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
             for (int64_t ch = 0; ch < chunks; ++ch) {
                 const size_t a_off = ((size_t)sh * chunks + ch) * a_chunk;
                 if (S.a_src != w.a.data() || S.a_off != a_off) {
+                    Stopwatch* ta = (sh == 0) ? new Stopwatch(&g_t_aup) : nullptr;
                     std::memcpy(S.bo_a->host_ptr, w.a.data() + a_off, a_chunk);
                     S.bo_a->sync_to_device(a_chunk);
+                    delete ta;
                     S.a_src = w.a.data();
                     S.a_off = a_off;
                 }
@@ -466,9 +474,12 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
                 if (!S.drv.setup_gemm_pipeline(0, kern->insts.data(), kern->insts.size(),
                                                *S.bo_a, *S.bo_b, *S.bo_c, kern->cu)) { ok = false; return; }
                 uint64_t seq = 0;
-                if (!S.drv.submit_gemm_async(0, *S.bo_a, *S.bo_b, *S.bo_c, &seq)) { ok = false; return; }
-                if (!S.drv.wait_gemm_seq(seq, 60000)) { ok = false; return; }
-                S.bo_c->sync_from_device(c_chunk * sizeof(int32_t));
+                { Stopwatch* th = (sh == 0) ? new Stopwatch(&g_t_hw) : nullptr;
+                  if (!S.drv.submit_gemm_async(0, *S.bo_a, *S.bo_b, *S.bo_c, &seq) ||
+                      !S.drv.wait_gemm_seq(seq, 60000)) { ok = false; delete th; return; }
+                  delete th; }
+                { Stopwatch* tc = (sh == 0) ? new Stopwatch(&g_t_cget) : nullptr;
+                  S.bo_c->sync_from_device(c_chunk * sizeof(int32_t)); delete tc; }
                 std::memcpy(S.cstage.data() + (size_t)ch * c_chunk, S.bo_c->host_ptr,
                             c_chunk * sizeof(int32_t));
             }
@@ -506,10 +517,9 @@ static const char* xdna1_get_name(ggml_backend_t) { return "XDNA1"; }
 
 static void xdna1_free(ggml_backend_t backend) {
     if (xdna1_profile()) {
-        const double tot = g_t_wq + g_t_aq + g_t_acp + g_t_bpk + g_t_npu + g_t_out;
-        XDNA1_LOG("profile wall (ms): weight-quant %.0f  act-quant %.0f  A-upload %.0f  "
-                  "B-pack %.0f  dispatch(total) %.0f  output %.0f  | total %.0f",
-                  g_t_wq, g_t_aq, g_t_acp, g_t_bpk, g_t_npu, g_t_out, tot);
+        XDNA1_LOG("profile wall (ms): weight-quant %.0f  act-quant %.0f  B-pack %.0f  "
+                  "dispatch %.0f [B-up %.0f  A-up %.0f  hw %.0f  C-get %.0f]  output %.0f",
+                  g_t_wq, g_t_aq, g_t_bpk, g_t_npu, g_t_bup, g_t_aup, g_t_hw, g_t_cget, g_t_out);
     }
     delete static_cast<xdna1_context*>(backend->context);
     delete backend;
