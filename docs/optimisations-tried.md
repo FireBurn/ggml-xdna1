@@ -170,3 +170,72 @@ So the next thing to understand is not a dataflow change: it is why a dispatch
 issued from the full backend is materially slower than the same dispatch issued
 from `test-gemm`. Until that is explained, further dataflow work is guesswork
 -- as the five attempts above demonstrate.
+
+## The 2.8x turned out to be useful anyway
+
+The unexplained gap above is still unexplained, but it is *stable*, which makes
+it usable as a calibration constant rather than only an embarrassment. The
+backend now predicts a rate for every matmul from the same fitted model, derated
+by 2.8, and declines shapes it would run slower than the CPU.
+
+That gate exists because partial offload is not automatically a win. Measured
+end to end at pp512 on this part:
+
+| model | outcome | predicted rates of its shapes, GMAC/s |
+| :-- | --: | :-- |
+| SmolLM2-135M | 0.83x | 22, 64, 147, 150 |
+| Gemma-4-E2B | 1.15x | 69, 78, 370, 419, 673, 794 |
+| Gemma-2-2B | 1.37x | 356, 445, 525, 679, 832 |
+
+The populations separate cleanly -- everything in the model that lost predicts
+at most 150, everything carrying real work in the two that won predicts at least
+356 -- so the default threshold is 300 GMAC/s. It is read off measured outcomes,
+not derived, and it does not travel to another part or another thread count.
+
+`kernel/model_coverage.py` reimplements the planner so a model can be checked
+against the gate without running a prefill.
+
+## Zero padding beats a smarter kernel
+
+K had to be a multiple of 256 because the template's accumulation loop is
+pipelined four deep and kt values of 5, 6, 7, 9, 10 and 11 all silently produce
+wrong results. That excluded SmolLM2 (K=576) and gpt-oss (K=2880) almost
+entirely, and the obvious fix -- generate a second template with a shallower
+pipeline -- means going back to mlir-aie for every awkward shape.
+
+Padding K up to the next multiple of 256 with zeros is exact, because a zero
+contributes nothing to an integer MAC, and it costs only the wasted work. The
+same trick on M removes the multiple-of-64 constraint entirely. Eligible weights
+went from 77% to 100% on Gemma-2, 23% to 91% on Qwen3.8-27B, 16% to 94% on
+gpt-oss-20B and 20% to 100% on SmolLM2, for no kernel work at all.
+
+The waste is not free, so the planner prices it: a plan's predicted rate is
+computed over *useful* MACs (M*K*N), not the padded shape, which is what stops
+it choosing a four-core layout that pads M by 4x to get more tiles.
+
+## Two bugs that only a conformance harness finds
+
+`test-backend-ops` was previously written off here as unable to test this
+backend. That was wrong -- it needs `supports_op` to answer true for
+`GGML_OP_NONE` and the view ops, because it asks about every tensor in the
+context rather than just the op under test. Answering false makes it skip every
+case and report OK, which is exactly what it did.
+
+With that fixed it found two bugs immediately, both invisible during inference
+because model weights outlive the process:
+
+* The packed weight cache is keyed by `src0->data`. ggml frees a tensor and
+  hands the same address to the next one, so the cache served the previous
+  tensor's weights. 42 of 365 cases passed in a batch; every one of them passed
+  when run alone.
+* The shard's "this weight is already uploaded" check compared `w.a.data()` --
+  also a recycled heap pointer. A repacked weight compared equal, the upload was
+  skipped, and the device kept computing against the previous weight's bytes.
+  This one survived the first fix and took the pass rate only to 79/365.
+
+Entries now carry a sampled fingerprint of their source bytes, and packings
+carry a generation number. 365/365 `MUL_MAT` and 872/872 `MUL_MAT_ID` pass.
+
+The lesson is not about pointers. It is that "the benchmark ran and the number
+looked plausible" had been the correctness signal for these paths, and it cannot
+distinguish a correct result from a stale one.

@@ -236,13 +236,20 @@ struct xdna1_context {
     // CPU for the life of the process. XDNA1_CACHE_MB sets a hard ceiling;
     // otherwise entries are admitted while MemAvailable stays above the
     // reserve, which adapts to whatever else is running.
-    // Cost-model calibration. cpu_mac_rate is what the eight-core 8945HS
-    // reaches on a Q4_K prefill; the break-even was read off the measured
-    // Gemma-4 curve (pp256 0.91x, pp512 1.15x), which brackets it between 736
-    // and 794 GMAC/s. Both are overridable because neither travels to another
-    // part or another thread count.
+    // Cost-model calibration, from three models whose outcome was measured
+    // end to end on this part (Ryzen 9 8945HS, 8 threads, Q4_K_M, pp512):
+    //
+    //   SmolLM2-135M  0.83x  shapes predict 22, 64, 147, 150 GMAC/s
+    //   Gemma-4-E2B   1.15x  shapes predict 69, 78, 370, 419, 673, 794
+    //   Gemma-2-2B    1.37x  shapes predict 356, 445, 525, 679, 832
+    //
+    // The populations separate: everything in the model that lost predicts
+    // <= 150, everything carrying real work in the two that won predicts
+    // >= 356. 300 GMAC/s sits in that gap. It is a threshold read off measured
+    // outcomes, not a derivation -- neither it nor the derate travels to
+    // another part or another thread count, hence the overrides.
     double derate = 2.8;
-    double cpu_mac_rate = 750e9;
+    double cpu_mac_rate = 300e9;
     bool   force = false;               // XDNA1_FORCE: offload regardless
 
     size_t cache_budget = 0;              // 0 = follow MemAvailable instead

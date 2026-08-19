@@ -18,6 +18,9 @@ machine it was measured on. Nothing here is estimated.
 | Work split across all four NPU columns | working, 4.05x |
 | Four core tiles per column, via the MemTile | working, 2.3x |
 | GGML backend plugin (`libggml-xdna1.so`) | working, correct |
+| `MUL_MAT` conformance vs the CPU reference | 365/365 |
+| `MUL_MAT_ID` (MoE) conformance | 872/872 |
+| Arbitrary M and K, by zero padding | working |
 | Prefill speed vs llama.cpp's CPU backend | 0.72x (pp128) to 1.32x (pp512) |
 
 **Gemma-4-E2B and Gemma-2-2B run end to end on the NPU, produce output
@@ -101,6 +104,59 @@ within 6% over a 22x range of shapes:
 against ~547 ms for the whole prefill on the CPU. Weight dequantise-and-repack
 is a further ~3.5 s, paid once at first use.
 
+## Which models this helps
+
+Anything unsupported falls back to the CPU backend through `supports_op`, so no
+model is broken by installing this. But a fallback is not a win, and a shape the
+NPU runs *slower* than the CPU is a regression that nothing downstream catches
+-- `llama-bench` reports throughput, never which backend produced it. So the
+backend predicts a rate for each shape and declines the ones it would lose.
+
+Three things decide whether a shape is eligible at all:
+
+1. **Size.** One dispatch's operands must fit the per-context device buffers
+   (26 / 12 / 4 MiB for A, B and C). Vocabulary projections never fit.
+2. **Shape.** M and K are zero-padded up to what the AIE2 template can express
+   -- K to a multiple of 256, M to a multiple of `64 * cores`. Zero-padded rows
+   and columns contribute nothing to an integer MAC, so the result is exact and
+   the only cost is the wasted work, which the planner prices in.
+3. **Batch.** Below `XDNA1_MIN_BATCH` (default 64) columns it stays on the CPU.
+   Decode is *deliberately* excluded: the NPU needs INT8 weights and reaches
+   ~19 GB/s through the shim against ~65 GB/s of DDR5, so single-token decode
+   cannot win regardless of kernel quality.
+
+Padding is what made the coverage general. Before it, K had to be a multiple of
+256 outright, which excluded whole model families:
+
+| model | eligible weights, before | after |
+| :-- | --: | --: |
+| Gemma-2-2B | 77% | 100% |
+| Qwen3.8-27B | 23% | 91% |
+| gpt-oss-20B (MoE) | 16% | 94% |
+| SmolLM2-135M | 20% | 100% |
+
+Two structural limits remain. **Vocabulary projections** (`256000 x 2304`,
+`262144 x 8960`) are far too large for one dispatch and are not worth chunking
+-- prefill only applies them to the last token. And **the packed INT8 weight
+cache costs one byte per parameter**, against roughly half that for Q4_K_M, so
+offloading a model roughly doubles its resident footprint. That is bounded, not
+unbounded: see `XDNA1_CACHE_MB` below.
+
+## Environment variables
+
+| | |
+| :-- | :-- |
+| `XDNA1_MIN_BATCH` | smallest `src1` column count to offload (default 64) |
+| `XDNA1_CPU_GMACS` | CPU reference rate the offload gate compares against |
+| `XDNA1_DERATE` | how much slower a backend dispatch is than the fitted kernel model (default 2.8) |
+| `XDNA1_FORCE` | offload every eligible shape, ignoring the gate |
+| `XDNA1_CACHE_MB` | hard ceiling on the packed weight cache |
+| `XDNA1_CACHE_RESERVE_MB` | memory to leave free when sizing that ceiling (default 2048) |
+| `XDNA1_CONTEXTS` | hardware contexts to open (default 4, one per column) |
+| `XDNA1_NO_CLFLUSH` | skip cache maintenance around DMA -- see Known issues |
+| `XDNA1_HEAP_MB` | device heap size (default 64) |
+| `XDNA1_PROFILE` | print where prefill time goes, and every planning decision |
+
 ## Using all four columns
 
 NPU1 has four columns. The way to use them is **four hardware contexts driven
@@ -126,34 +182,22 @@ A multi-worker *kernel* does not work: it hangs the NPU (see Known issues).
 
 ## Building
 
-### Kernels (needs mlir-aie)
+### Kernels
 
-```bash
-MLIR_AIE_VENV=/path/to/venv-with-mlir_aie ./kernel/build_kernels.sh
-```
+Nothing to build. GEMM kernels are synthesised in-process by patching a
+built-in AIE2 template (`src/xdna1-template.h`), so a deployment is one shared
+object plus `/dev/accel/accel0` -- no mlir-aie, no XRT, no kernel directory, no
+per-shape build step. `ldd` on the plugin shows only libstdc++, libm, libgcc
+and libc.
 
-For a specific model, ask which shapes it needs:
+`kernel/gen_gemm.py` and `kernel/make_template.py` remain for regenerating the
+templates themselves, which needs mlir-aie; see
+[docs/kernel-generation.md](docs/kernel-generation.md).
 
-```bash
-python3 kernel/shapes_for_model.py model.gguf     # prints a SHAPES line
-SHAPES="$(python3 kernel/shapes_for_model.py model.gguf)" ./kernel/build_kernels.sh
-```
-
-A weight is offloadable when M and K are both multiples of 64 and all three
-operands fit the 64 MB device heap together (`2*M*K + M*64*4`). Vocabulary
-projections normally fail the second test and stay on the CPU. Coverage of the
-models to hand:
-
-```
-SmolLM2-135M    4 kernels cover 210/211 weight tensors
-gemma-2-2b      5 kernels cover 182/183
-gemma-4-E2B    12 kernels cover 316/318
-```
-
-**A hardware context takes at most 32 compute units**, so keep the kernel
-directory trimmed to the shapes one model needs. Exceeding it used to make
+**A hardware context takes at most 32 compute units**, so the backend caps the
+number of distinct shapes it will register. Exceeding it used to make
 `CONFIG_HWCTX` fail and the backend disable itself while llama.cpp quietly ran
-on the CPU; that is now capped with a warning.
+on the CPU.
 
 ### Host code
 
@@ -167,6 +211,25 @@ For the ggml plugin, point at a ggml source tree:
 
 ```bash
 cmake -B build -DGGML_SOURCE_DIR=/path/to/llama.cpp/ggml
+```
+
+The plugin tracks the current `ggml_backend_i` / `ggml_backend_buffer_i` layout,
+so it needs a recent ggml: it does not compile against a tree from mid-2025
+(`too many initializers for 'ggml_backend_i'`). Developed against llama.cpp
+`169e4a7ff`. Only `ggml-backend-impl.h` forces a source tree rather than
+installed headers.
+
+Load it as a plugin:
+
+```bash
+GGML_BACKEND_PATH=/path/to/libggml-xdna1.so llama-bench -m model.gguf -p 512
+```
+
+Correctness is checked with llama.cpp's own conformance harness:
+
+```bash
+GGML_BACKEND_PATH=... XDNA1_FORCE=1 XDNA1_MIN_BATCH=1 \
+  test-backend-ops test -b xdna1
 ```
 
 Gemma-4 needs a llama.cpp new enough to know the `gemma4` architecture.
@@ -273,21 +336,33 @@ sudo sh -c 'echo 0000:c6:00.1 > /sys/bus/pci/drivers/amdxdna/unbind'
 sudo sh -c 'echo 0000:c6:00.1 > /sys/bus/pci/drivers/amdxdna/bind'
 ```
 
-### `test-backend-ops` cannot validate this backend
+### One `test-backend-ops` case fails by design
 
-Every one of its `MUL_MAT` cases uses `n=1` or dimensions that are not
-multiples of 64, so zero tests run and it reports OK. Correctness here is
-established by `tests/test-gemm` against a CPU reference, and by checking that
-greedy generation matches the CPU backend token for token.
+```
+MUL_MAT(type_a=f32,type_b=f32,m=1,n=1,k=2048): ERR = 0.0027 > 0.0005
+```
 
-## Replacing the Python kernel generator with C
+A single 2048-element dot product, quantised to INT8 on both operands, with no
+other outputs to average the error metric over. It is INT8 precision, not a
+wrong answer, and it is unreachable in normal use -- both `XDNA1_MIN_BATCH` and
+the offload gate exclude a 1x1 output. It only runs with `XDNA1_FORCE=1
+XDNA1_MIN_BATCH=1`, which is how the other 1244 cases are exercised.
 
-The per-shape generator needs an mlir-aie install and a couple of minutes per
-shape. It can be almost entirely removed: every single-core instruction stream
-is 420 bytes with an identical op sequence and only **6 differing bytes** --
-three `uint16` DMA lengths in KiB -- and IRON's `ScratchpadParameter` can make
-the core's loop bounds runtime values so one PDI serves every shape. See
-[docs/kernel-generation.md](docs/kernel-generation.md).
+Note that the suite needs `supports_op` to answer true for `GGML_OP_NONE` and
+the view ops, as every upstream backend does: it asks about *every tensor in
+the context*, not just the op under test, so answering false makes it skip
+every case and report OK.
+
+## Synthesising kernels instead of compiling them
+
+The per-shape mlir-aie generator needed an install and a couple of minutes per
+shape. It is gone from the runtime path. Every single-core instruction stream is
+420 bytes with an identical op sequence and only **6 differing bytes** -- three
+`uint16` DMA lengths in KiB -- and the core's two loop bounds are plain
+immediates in the PDI. So one template blob plus five patched integers covers
+every shape the hardware can express, and `src/xdna1-kernel.cpp` does it in
+about seventy lines. See [docs/kernel-generation.md](docs/kernel-generation.md)
+for how the offsets were found and verified.
 
 ## License
 
