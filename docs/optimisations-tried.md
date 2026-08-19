@@ -346,3 +346,40 @@ A-up (82 ms) is second and is harder: it is re-uploading packed weights because
 four shards cycle two shapes through one device buffer, and weights cannot be
 made device-resident (`CREATE_BO` above 64 MB fails with `ENOSPC` against ~900 MB
 of packed weights).
+
+## MemTile B replay: rejected, and now measured on the four-core kernel
+
+Removing the host-side B replication was the top item after the 2.8x closed:
+3.31 GB of memcpy per Gemma-2 prefill, 128 ms, spent handing the core the same
+K column once per M-tile group. `gen_gemm_col4.py --stage-b` implements it --
+stage the column in the MemTile, replay it with `repeat_count`, and the host
+sends it once. The host packing needs no change at all, because the first
+group's worth of the existing stream *is* the single copy.
+
+It is correct and it is slower. M=1792 K=1536, four cores, seven groups:
+
+```
+              B stream      us/dispatch
+plain          688128 B        581.2
+staged          98304 B        694.9      -19.6%
+```
+
+Seven times less B, one fifth of the speed lost. The trade is ~114 us of extra
+device latency per dispatch against ~23 us of host memcpy saved -- five to one
+against, and that is before noting the host copy is largely overlapped with the
+device already while the added latency is not. The earlier one-core measurement
+(25% slower) was not an artefact of one core.
+
+It also barely applies. `repeat_count` runs out of MemTile BD IDs above seven
+groups, and one K column has to fit the MemTile's 448 KB, so K <= 7168:
+
+```
+groups  5 OK   6 OK   7 OK   8 FAIL
+```
+
+Gemma-2's two offloaded shapes are 2304x2304 (nine groups) and 768x9216
+(K=9216). **Neither qualifies.** So the optimisation is a regression on the
+shapes it can express and cannot express the shapes that would want it.
+
+The flag is kept because the trade is a latency-versus-bytes one and could move
+with a deeper MemTile buffer, but nothing should be built on it as it stands.

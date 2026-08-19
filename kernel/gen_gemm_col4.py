@@ -25,7 +25,16 @@ from aie.utils.compile import compile_mlir_module
 
 T = 64
 
-def build(M, K, N, NC, outdir, verbose=True):
+# The core wants a B tile on every (group, kt) step, so without staging the
+# host sends the whole K column once per group -- for 2304x2304 with four
+# cores that is nine copies, and a Gemma-2 prefill spends 128 ms doing nothing
+# but that memcpy. Staging the column in the MemTile and replaying it with
+# repeat_count sends it once. The MemTile holds 448 KB, so this only applies
+# while one K column fits: n_kt * 64 * 64 <= 448 KB, i.e. K <= 7168.
+MEMTILE = 448 * 1024
+
+
+def build(M, K, N, NC, outdir, verbose=True, stage_b=False):
     assert M % (T * NC) == 0 and K % T == 0 and N == T
     out = Path(outdir).resolve(); out.mkdir(parents=True, exist_ok=True)
     device = dev.from_name("npu1", n_cols=1)
@@ -46,7 +55,19 @@ def build(M, K, N, NC, outdir, verbose=True):
     a_parts = of_a.cons().split([i * T * T for i in range(NC)],
                                 obj_types=[tile_a] * NC, depths=[2] * NC,
                                 names=[f"a{i}" for i in range(NC)])
-    of_b = ObjectFifo(tile_b, depth=2, name="in_b")          # broadcast to all cores
+    col_bytes = n_kt * T * T
+    b_depth = 2 if 2 * col_bytes <= MEMTILE else (1 if col_bytes <= MEMTILE else 0)
+    staged = stage_b and b_depth > 0 and groups > 1
+    if staged:
+        col_b = np.ndarray[(n_kt * T * T,), np.dtype[np.int8]]
+        of_b_src = ObjectFifo(col_b, depth=b_depth, name="in_b")
+        # repeat_count is illegal on a shim tile, hence forward() onto the
+        # MemTile first; the L1 fifo then broadcasts single tiles to the cores.
+        of_b = of_b_src.cons().forward(obj_type=tile_b, depth=2, name="in_b_l1",
+                                       repeat_count=groups)
+    else:
+        of_b_src = ObjectFifo(tile_b, depth=2, name="in_b")   # broadcast to all cores
+        of_b = of_b_src
     of_c = ObjectFifo(tile_c4, depth=2, name="out_c")
     c_parts = of_c.prod().join([i * T * T for i in range(NC)],
                                obj_types=[tile_c] * NC, depths=[2] * NC,
@@ -70,7 +91,7 @@ def build(M, K, N, NC, outdir, verbose=True):
                for i in range(NC)]
 
     a_len = groups * n_kt * NC * T * T
-    b_len = groups * n_kt * T * T
+    b_len = (n_kt * T * T) if staged else (groups * n_kt * T * T)
     c_len = groups * NC * T * T
     a_s = np.ndarray[(a_len,), np.dtype[np.int8]]
     b_s = np.ndarray[(b_len,), np.dtype[np.int8]]
@@ -80,7 +101,7 @@ def build(M, K, N, NC, outdir, verbose=True):
     with rt.sequence(a_s, b_s, c_s) as (a, b, c):
         rt.start(*workers)
         rt.fill(of_a.prod(), a)
-        rt.fill(of_b.prod(), b)
+        rt.fill(of_b_src.prod(), b)
         rt.drain(of_c.cons(), c, wait=True)
 
     mod = Program(device, rt).resolve_program()
@@ -88,14 +109,18 @@ def build(M, K, N, NC, outdir, verbose=True):
     compile_mlir_module(mod, xclbin_path=out / "matmul.xclbin", insts_path=out / "insts.bin",
                         elf_path=out / "matmul.elf", work_dir=out, device=device, verbose=False)
     (out / "shape.txt").write_text(f"{M} {K} {N} {NC} {a_len} {b_len} {c_len}\n")
+    (out / "b_elems.txt").write_text(f"{b_len}\n")
     if verbose:
         print(f"[col4] M={M} K={K} N={N} cores={NC} groups={groups}  "
-              f"A={a_len/1e6:.2f}MB B={b_len/1e6:.2f}MB C={c_len*4/1e6:.2f}MB")
+              f"A={a_len/1e6:.2f}MB B={b_len/1e6:.2f}MB C={c_len*4/1e6:.2f}MB"
+              f"{'  (B staged in MemTile)' if staged else ''}")
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("-M", type=int, default=1536); p.add_argument("-K", type=int, default=1536)
     p.add_argument("-N", type=int, default=64);   p.add_argument("-c", "--cores", type=int, default=4)
     p.add_argument("-o", "--outdir", default="./col4")
+    p.add_argument("--stage-b", action="store_true",
+                   help="replay B from the MemTile instead of the host sending it per group")
     a = p.parse_args()
-    build(a.M, a.K, a.N, a.cores, a.outdir)
+    build(a.M, a.K, a.N, a.cores, a.outdir, stage_b=a.stage_b)
