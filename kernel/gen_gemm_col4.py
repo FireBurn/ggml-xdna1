@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Four core tiles in one column, fed through the MemTile.
+
+The earlier multi-worker attempt gave each worker its own shim DMA channels and
+hung. The supported pattern is one shim stream per operand into the MemTile,
+which then splits A across the cores, broadcasts B to all of them, and joins C
+back. That fits 2 in + 1 out shim channels, and as a side effect each B tile is
+fetched once for four cores instead of once each.
+
+Stream order the host must produce, for NC cores:
+  A: for g in M-tile groups: for kt: A[g*NC + 0..NC-1][kt]   (NC tiles, one per core)
+  B: for g: for kt: B[kt]
+  C: for g: C[g*NC + 0..NC-1]
+"""
+import argparse
+from pathlib import Path
+import numpy as np
+import aie.iron as iron
+from aie.iron import ObjectFifo, Program, Runtime, Worker
+from aie.iron.controlflow import range_
+from aie.iron.kernels import mm
+from aie.iron.device.tile import Tile
+import aie.iron.device as dev
+from aie.utils.compile import compile_mlir_module
+
+T = 64
+
+def build(M, K, N, NC, outdir, verbose=True):
+    assert M % (T * NC) == 0 and K % T == 0 and N == T
+    out = Path(outdir).resolve(); out.mkdir(parents=True, exist_ok=True)
+    device = dev.from_name("npu1", n_cols=1)
+    iron.set_current_device(device)
+
+    matmul = mm(T, T, T, input_dtype=np.int8, output_dtype=np.int32, vectorized=True)
+    zero = matmul.zero
+    n_mt, n_kt = M // T, K // T
+    groups = n_mt // NC
+
+    tile_a  = np.ndarray[(T * T,), np.dtype[np.int8]]
+    tile_b  = np.ndarray[(T * T,), np.dtype[np.int8]]
+    tile_c  = np.ndarray[(T * T,), np.dtype[np.int32]]
+    tile_a4 = np.ndarray[(NC * T * T,), np.dtype[np.int8]]
+    tile_c4 = np.ndarray[(NC * T * T,), np.dtype[np.int32]]
+
+    of_a = ObjectFifo(tile_a4, depth=2, name="in_a")
+    a_parts = of_a.cons().split([i * T * T for i in range(NC)],
+                                obj_types=[tile_a] * NC, depths=[2] * NC,
+                                names=[f"a{i}" for i in range(NC)])
+    of_b = ObjectFifo(tile_b, depth=2, name="in_b")          # broadcast to all cores
+    of_c = ObjectFifo(tile_c4, depth=2, name="out_c")
+    c_parts = of_c.prod().join([i * T * T for i in range(NC)],
+                               obj_types=[tile_c] * NC, depths=[2] * NC,
+                               names=[f"c{i}" for i in range(NC)])
+
+    def core_body(a_in, b_in, c_out, mm_fn, zero_fn):
+        for _ in range_(groups):
+            ec = c_out.acquire(1)
+            zero_fn(ec)
+            for _ in range_(n_kt):
+                ea = a_in.acquire(1)
+                eb = b_in.acquire(1)
+                mm_fn(ea, eb, ec)
+                a_in.release(1)
+                b_in.release(1)
+            c_out.release(1)
+
+    workers = [Worker(core_body,
+                      fn_args=[a_parts[i].cons(), of_b.cons(), c_parts[i].prod(), matmul, zero],
+                      tile=Tile(0, 2 + i))
+               for i in range(NC)]
+
+    a_len = groups * n_kt * NC * T * T
+    b_len = groups * n_kt * T * T
+    c_len = groups * NC * T * T
+    a_s = np.ndarray[(a_len,), np.dtype[np.int8]]
+    b_s = np.ndarray[(b_len,), np.dtype[np.int8]]
+    c_s = np.ndarray[(c_len,), np.dtype[np.int32]]
+
+    rt = Runtime()
+    with rt.sequence(a_s, b_s, c_s) as (a, b, c):
+        rt.start(*workers)
+        rt.fill(of_a.prod(), a)
+        rt.fill(of_b.prod(), b)
+        rt.drain(of_c.cons(), c, wait=True)
+
+    mod = Program(device, rt).resolve_program()
+    (out / "matmul.mlir").write_text(str(mod))
+    compile_mlir_module(mod, xclbin_path=out / "matmul.xclbin", insts_path=out / "insts.bin",
+                        elf_path=out / "matmul.elf", work_dir=out, device=device, verbose=False)
+    (out / "shape.txt").write_text(f"{M} {K} {N} {NC} {a_len} {b_len} {c_len}\n")
+    if verbose:
+        print(f"[col4] M={M} K={K} N={N} cores={NC} groups={groups}  "
+              f"A={a_len/1e6:.2f}MB B={b_len/1e6:.2f}MB C={c_len*4/1e6:.2f}MB")
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("-M", type=int, default=1536); p.add_argument("-K", type=int, default=1536)
+    p.add_argument("-N", type=int, default=64);   p.add_argument("-c", "--cores", type=int, default=4)
+    p.add_argument("-o", "--outdir", default="./col4")
+    a = p.parse_args()
+    build(a.M, a.K, a.N, a.cores, a.outdir)

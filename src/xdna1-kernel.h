@@ -27,13 +27,21 @@ namespace ggml_xdna1 {
 struct KernelBlob {
     std::vector<uint8_t> pdi;
     std::vector<uint8_t> insts;
+    int cores = 1;        // core tiles in the column this kernel drives
 };
+
+// Core tiles per column a kernel may use. Four cores fed through the MemTile
+// measured 352 GMAC/s against 156 for one (1536x1536x64), and fetch each B
+// tile once for all four rather than once each.
+static const int XDNA1_CORES_MAX = 4;
 
 // Shapes the template can be patched to. K must be a positive multiple of 256;
 // M any multiple of 64.
-bool kernel_shape_supported(int64_t M, int64_t K, int64_t N);
+bool kernel_shape_supported(int64_t M, int64_t K, int64_t N, int cores = 1);
 
-// Returns false if the shape is unsupported.
-bool synthesise_kernel(int64_t M, int64_t K, int64_t N, KernelBlob& out);
+// Returns false if the shape is unsupported. `cores` must be 1 or
+// XDNA1_CORES_MAX; the four-core form additionally needs M a multiple of
+// 64*cores, since the M-tiles are dealt round-robin across the cores.
+bool synthesise_kernel(int64_t M, int64_t K, int64_t N, KernelBlob& out, int cores = 1);
 
 } // namespace ggml_xdna1

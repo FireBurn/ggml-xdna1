@@ -23,12 +23,17 @@ constexpr size_t INS_C_OFF  = 273;
 // rather than trusted.
 constexpr int64_t KT_MULTIPLE = 4;
 constexpr int64_t MAX_MT = 2048;   // 32*(mt-1) must fit a uint16
+
+// The four-core PDI is the one-core design replicated per core, so its two
+// immediates repeat at this stride.
+constexpr size_t PDI4_CORE_STRIDE = 2672;
 } // namespace
 
-bool kernel_shape_supported(int64_t M, int64_t K, int64_t N) {
+bool kernel_shape_supported(int64_t M, int64_t K, int64_t N, int cores) {
     if (M <= 0 || K <= 0 || N != TILE) return false;
-    if (M % TILE || K % TILE) return false;
-    const int64_t mt = M / TILE, kt = K / TILE;
+    if (cores != 1 && cores != XDNA1_CORES_MAX) return false;
+    if (M % (TILE * cores) || K % TILE) return false;
+    const int64_t mt = M / TILE / cores, kt = K / TILE;
     if (kt < KT_MULTIPLE || kt % KT_MULTIPLE || mt > MAX_MT) return false;
     // Transfer lengths are uint16 counts of KiB.
     const uint64_t a_kib = (uint64_t)M * K >> 10;
@@ -36,20 +41,35 @@ bool kernel_shape_supported(int64_t M, int64_t K, int64_t N) {
     return a_kib && a_kib <= 0xFFFF && c_kib && c_kib <= 0xFFFF;
 }
 
-bool synthesise_kernel(int64_t M, int64_t K, int64_t N, KernelBlob& out) {
-    if (!kernel_shape_supported(M, K, N)) return false;
+bool synthesise_kernel(int64_t M, int64_t K, int64_t N, KernelBlob& out, int cores) {
+    if (!kernel_shape_supported(M, K, N, cores)) return false;
+    out.cores = cores;
 
-    out.pdi.assign(XDNA1_TEMPLATE_PDI, XDNA1_TEMPLATE_PDI + XDNA1_TEMPLATE_PDI_LEN);
-    out.insts.assign(XDNA1_TEMPLATE_INSTS, XDNA1_TEMPLATE_INSTS + XDNA1_TEMPLATE_INSTS_LEN);
+    const bool multi = cores > 1;
+    const unsigned char* tpdi = multi ? XDNA1_TEMPLATE4_PDI   : XDNA1_TEMPLATE_PDI;
+    const size_t         tpl  = multi ? XDNA1_TEMPLATE4_PDI_LEN : XDNA1_TEMPLATE_PDI_LEN;
+    const unsigned char* tins = multi ? XDNA1_TEMPLATE4_INSTS : XDNA1_TEMPLATE_INSTS;
+    const size_t         til  = multi ? XDNA1_TEMPLATE4_INSTS_LEN : XDNA1_TEMPLATE_INSTS_LEN;
 
-    out.pdi[PDI_KT_OFF] = (uint8_t)(K / TILE - 1);
-    const uint16_t mt_imm = (uint16_t)(32 * (M / TILE - 1));
-    std::memcpy(&out.pdi[PDI_MT_OFF], &mt_imm, sizeof(mt_imm));
+    out.pdi.assign(tpdi, tpdi + tpl);
+    out.insts.assign(tins, tins + til);
 
+    // Each core runs M/(64*cores) output tiles and accumulates over K/64.
+    const uint8_t  kt_imm = (uint8_t)(K / TILE - 1);
+    const uint16_t mt_imm = (uint16_t)(32 * (M / TILE / cores - 1));
+    for (int i = 0; i < cores; ++i) {
+        const size_t base = (size_t)i * PDI4_CORE_STRIDE;
+        out.pdi[PDI_KT_OFF + base] = kt_imm;
+        std::memcpy(&out.pdi[PDI_MT_OFF + base], &mt_imm, sizeof(mt_imm));
+    }
+
+    // A carries every M-tile; B is fetched once per core group rather than
+    // once per M-tile, so it is `cores` times smaller than A.
     const uint16_t a_kib = (uint16_t)((uint64_t)M * K >> 10);
+    const uint16_t b_kib = (uint16_t)((uint64_t)M * K / cores >> 10);
     const uint16_t c_kib = (uint16_t)((uint64_t)M * N * sizeof(int32_t) >> 10);
     std::memcpy(&out.insts[INS_A_OFF], &a_kib, sizeof(a_kib));
-    std::memcpy(&out.insts[INS_B_OFF], &a_kib, sizeof(a_kib));
+    std::memcpy(&out.insts[INS_B_OFF], multi ? &b_kib : &a_kib, sizeof(a_kib));
     std::memcpy(&out.insts[INS_C_OFF], &c_kib, sizeof(c_kib));
     return true;
 }

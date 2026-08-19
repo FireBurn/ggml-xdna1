@@ -53,9 +53,19 @@ struct GemmShape {
 };
 
 // A is row-major [M][K], B is row-major [K][N].
-void pack_a(const int8_t* A, int8_t* dst, const GemmShape& s);
-void pack_b(const int8_t* B, int8_t* dst, const GemmShape& s);
+//
+// `cores` is the number of core tiles the kernel drives. With one core the
+// stream is (mt, nt, kt). With several, the MemTile deals M-tiles round-robin
+// across the cores, so the order becomes (group, kt, core) for A and
+// (group, core) for C, and B is sent once per group rather than per M-tile.
+void pack_a(const int8_t* A, int8_t* dst, const GemmShape& s, int cores = 1);
+void pack_b(const int8_t* B, int8_t* dst, const GemmShape& s, int cores = 1);
 // C is written row-major [M][N].
-void unpack_c(const int32_t* src, int32_t* C, const GemmShape& s);
+void unpack_c(const int32_t* src, int32_t* C, const GemmShape& s, int cores = 1);
+
+// Elements the B stream needs for a given core count.
+static inline size_t b_stream_elems(const GemmShape& s, int cores) {
+    return s.b_elems() / (size_t)cores;
+}
 
 } // namespace ggml_xdna1

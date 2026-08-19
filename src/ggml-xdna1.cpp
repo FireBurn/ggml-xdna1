@@ -75,7 +75,8 @@ size_t dispatch_bytes(int M, int K, int N) {
 
 struct Kernel {
     int M = 0, K = 0, N = 0;
-    size_t b_elems = 0;   // K*64 when B is MemTile-staged, else M*K
+    int cores = 1;        // core tiles per column this kernel drives
+    size_t b_elems = 0;
     std::vector<uint8_t> pdi;
     std::vector<uint8_t> insts;
     int cu = 0;
@@ -83,10 +84,16 @@ struct Kernel {
 };
 
 struct PackedWeight {
-    std::vector<int8_t> a;      // packed to the kernel's tile layout
+    std::vector<int8_t> a;      // packed per shard, so a shard's slice is contiguous
     std::vector<float>  scale;  // per output row (length M)
     int M = 0, K = 0;
+    int shards = 0, cores = 0;  // layout this packing was produced for
 };
+
+// How a matmul is spread over the device: `shards` hardware contexts, each
+// driving `cores` core tiles in its column. More total cores is better, and
+// four-core kernels need M/shards to be a multiple of 64*4.
+struct Split { int shards = 0, cores = 0; };
 
 // One hardware context. The firmware serialises commands within a context but
 // partitions spatially across them, so N contexts driven from N threads run N
@@ -190,17 +197,34 @@ bool dispatch_fits(const xdna1_context* ctx, int64_t M, int64_t K) {
 // loses: it shrinks the B upload (which is per matmul) but multiplies the
 // weight upload and the submit count, which are per dispatch. One dispatch per
 // shard it is.
-const Kernel* find_kernel(const xdna1_context* ctx, int64_t M, int64_t K) {
-    for (const auto& k : ctx->kernels) if (k.M == M && k.K == K) return &k;
+const Kernel* find_kernel(const xdna1_context* ctx, int64_t M, int64_t K, int cores) {
+    for (const auto& k : ctx->kernels)
+        if (k.M == M && k.K == K && k.cores == cores) return &k;
     return nullptr;
+}
+
+Split choose_split(const xdna1_context* ctx, int64_t M, int64_t K) {
+    Split best;
+    int best_total = 0;
+    for (int n = (int)ctx->shards.size(); n >= 1; --n) {
+        if (M % n) continue;
+        const int64_t Mw = M / n;
+        for (int c : { XDNA1_CORES_MAX, 1 }) {
+            if (!kernel_shape_supported(Mw, K, TILE, c)) continue;
+            if (!dispatch_fits(ctx, Mw, K)) continue;
+            const int total = n * c;
+            if (total > best_total) { best_total = total; best = { n, c }; }
+        }
+    }
+    return best;
 }
 
 // Synthesises the kernel for a shape and registers it as a compute unit on
 // every context, if it is not registered already. Called from mul_mat, so a
 // model pays this once per distinct GEMM shape.
-const Kernel* ensure_kernel(xdna1_context* ctx, int64_t M, int64_t K) {
-    if (const Kernel* k = find_kernel(ctx, M, K)) return k;
-    if (!kernel_shape_supported(M, K, TILE) || !dispatch_fits(ctx, M, K)) return nullptr;
+const Kernel* ensure_kernel(xdna1_context* ctx, int64_t M, int64_t K, int cores) {
+    if (const Kernel* k = find_kernel(ctx, M, K, cores)) return k;
+    if (!kernel_shape_supported(M, K, TILE, cores) || !dispatch_fits(ctx, M, K)) return nullptr;
     if (ctx->kernels.size() >= MAX_CUS) {
         XDNA1_LOG("cannot add %lldx%lld: already at the %zu compute-unit limit",
                   (long long)M, (long long)K, MAX_CUS);
@@ -208,13 +232,13 @@ const Kernel* ensure_kernel(xdna1_context* ctx, int64_t M, int64_t K) {
     }
 
     KernelBlob blob;
-    if (!synthesise_kernel(M, K, TILE, blob)) return nullptr;
+    if (!synthesise_kernel(M, K, TILE, blob, cores)) return nullptr;
 
     Kernel k;
-    k.M = (int)M; k.K = (int)K; k.N = TILE;
+    k.M = (int)M; k.K = (int)K; k.N = TILE; k.cores = cores;
     k.pdi = std::move(blob.pdi);
     k.insts = std::move(blob.insts);
-    k.b_elems = (size_t)M * K;
+    k.b_elems = (size_t)M * K / cores;
     k.cu = (int)ctx->kernels.size();
     ctx->kernels.push_back(std::move(k));
 
@@ -355,10 +379,20 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1];
 
-    const int nsh = shard_count(ctx, M, K);
+    const Split sp = choose_split(ctx, M, K);
+    if (!sp.shards) return false;
+    const int nsh = sp.shards;
     const int64_t Mw = M / nsh;                      // rows per shard
-    const Kernel* kern = ensure_kernel(ctx, Mw, K);
+    const Kernel* kern = ensure_kernel(ctx, Mw, K, sp.cores);
     if (!kern) return false;
+    if (xdna1_profile()) {
+        static std::unordered_map<uint64_t,int> seen;
+        const uint64_t key = ((uint64_t)M << 32) | (uint32_t)K;
+        if (!seen[key]++)
+            XDNA1_LOG("split %5lldx%-5lld -> %d shards x %d cores (%d tiles), Mw=%lld",
+                      (long long)M, (long long)K, sp.shards, sp.cores,
+                      sp.shards * sp.cores, (long long)Mw);
+    }
     const int64_t Mk = Mw, chunks = 1;
 
     GemmShape full{ (int)M,  (int)K, TILE };         // packing layout for the weight
@@ -383,13 +417,21 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
             w.scale[m] = s;
             quantize_row(r, rows.data() + m * K, K, s > 0.0f ? 1.0f / s : 0.0f);
         }
-        // Stream order is M-tile major, so each shard's rows are a contiguous
-        // slice of the packed buffer and no reshuffling is needed to split.
+        // Packed per shard, so a shard's slice stays contiguous whichever stream
+        // order the kernel wants: one core is M-tile major, four cores deal
+        // M-tiles round-robin across the column.
+        w.shards = nsh; w.cores = sp.cores;
         w.a.resize(full.a_elems());
-        pack_a(rows.data(), w.a.data(), full);
+        {
+            const size_t a_slice = part.a_elems();
+            for (int sh = 0; sh < nsh; ++sh)
+                pack_a(rows.data() + (size_t)sh * Mw * K,
+                       w.a.data() + (size_t)sh * a_slice, part, sp.cores);
+        }
         it = ctx->wcache.emplace(src0->data, std::move(w)).first;
     }
     const PackedWeight& w = it->second;
+    if (w.shards != nsh || w.cores != sp.cores) return false;   // layout must match
 
     // --- activations: per-column INT8 quantise (a column of B is a row of src1)
     const int64_t n_blocks = (N + TILE - 1) / TILE;
@@ -546,12 +588,17 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
 static const char* xdna1_get_name(ggml_backend_t) { return "XDNA1"; }
 
 static void xdna1_free(ggml_backend_t backend) {
+    // The context is a process-wide singleton shared by every backend instance
+    // (g_ctx), so it must outlive any one of them. Deleting it here left g_ctx
+    // dangling, and because bring_up() returns early when g_ctx is non-null,
+    // the next llama_context silently ran on freed memory -- which showed up as
+    // a second benchmark in the same process being ~40% slower with the profile
+    // counters frozen, since no work reached the device at all.
     if (xdna1_profile()) {
         XDNA1_LOG("profile wall (ms): weight-quant %.0f  act-quant %.0f  B-pack %.0f  "
                   "dispatch %.0f [B-up %.0f  A-up %.0f  hw %.0f  C-get %.0f]  output %.0f",
                   g_t_wq, g_t_aq, g_t_bpk, g_t_npu, g_t_bup, g_t_aup, g_t_hw, g_t_cget, g_t_out);
     }
-    delete static_cast<xdna1_context*>(backend->context);
     delete backend;
 }
 
@@ -636,8 +683,7 @@ static bool xdna1_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op)
     if (b->ne[1] < ctx->min_batch) return false;   // decode stays on the CPU
     // A kernel need only cover a divisor of the per-shard M; the shard chunks.
     const int64_t M = a->ne[1], K = a->ne[0];
-    const int64_t Mw = M / shard_count(ctx, M, K);
-    return kernel_shape_supported(Mw, K, TILE) && dispatch_fits(ctx, Mw, K);
+    return choose_split(ctx, M, K).shards != 0;
 }
 
 static bool xdna1_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {

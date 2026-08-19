@@ -33,14 +33,16 @@ static std::vector<uint8_t> slurp(const std::string& p) {
 
 int main(int argc, char** argv) {
     if (argc < 5) {
-        fprintf(stderr, "usage: %s <kernel-dir|-> <M> <K> <N> [iters] [cols]\n"
-                        "  '-' synthesises the kernel from the built-in template\n", argv[0]);
+        fprintf(stderr, "usage: %s <kernel-dir|-> <M> <K> <N> [iters] [cols] [cores]\n"
+                        "  '-' synthesises the kernel from the built-in template\n"
+                        "  cores: 1 (default) or 4 core tiles per column\n", argv[0]);
         return 2;
     }
     const std::string dir = argv[1];
     GemmShape s{ atoi(argv[2]), atoi(argv[3]), atoi(argv[4]) };
     const int iters = argc > 5 ? atoi(argv[5]) : 100;
     const int cols  = argc > 6 ? atoi(argv[6]) : 1;
+    const int cores = argc > 7 ? atoi(argv[7]) : 1;
     if (!s.valid()) { fprintf(stderr, "M, K and N must be positive multiples of %d\n", XDNA1_TILE); return 2; }
 
     std::vector<int8_t>  A((size_t)s.M * s.K), B((size_t)s.K * s.N);
@@ -62,7 +64,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> pdi, ins;
     if (dir == "-") {
         KernelBlob blob;
-        if (!synthesise_kernel(s.M, s.K, s.N, blob)) {
+        if (!synthesise_kernel(s.M, s.K, s.N, blob, cores)) {
             fprintf(stderr, "shape not supported by the template "
                             "(K must be a multiple of 256)\n");
             return 2;
@@ -78,17 +80,17 @@ int main(int argc, char** argv) {
     auto bo_a = drv.alloc_bo(s.a_elems(), BoType::Dev);
     // b_elems.txt records the B stream length: kernels that stage B in the
     // MemTile need only one copy of the K column, not one per M-tile.
-    size_t b_len = s.b_elems();
+    size_t b_len = b_stream_elems(s, cores);
     if (dir != "-") { std::ifstream f(dir + "/b_elems.txt"); if (f) { size_t v; if (f >> v) b_len = v; } }
     auto bo_b = drv.alloc_bo(b_len, BoType::Dev);
     auto bo_c = drv.alloc_bo(s.c_elems() * sizeof(int32_t), BoType::Dev);
     if (!bo_a || !bo_b || !bo_c) { fprintf(stderr, "BO allocation failed\n"); return 1; }
 
-    pack_a(A.data(), (int8_t*)bo_a->host_ptr, s);
+    pack_a(A.data(), (int8_t*)bo_a->host_ptr, s, cores);
     {
         std::vector<int8_t> full(s.b_elems());
-        pack_b(B.data(), full.data(), s);
-        std::memcpy(bo_b->host_ptr, full.data(), b_len);   // first copy == all copies
+        pack_b(B.data(), full.data(), s, cores);
+        std::memcpy(bo_b->host_ptr, full.data(), b_len);
     }
     memset(bo_c->host_ptr, 0, s.c_elems() * sizeof(int32_t));
     bo_a->sync_to_device(); bo_b->sync_to_device(); bo_c->sync_to_device();
@@ -99,7 +101,7 @@ int main(int argc, char** argv) {
     if (!drv.wait_gemm_seq(seq, 60000)) return 1;
     if (!drv.command_completed(0)) { fprintf(stderr, "NPU command aborted -- results are not valid\n"); return 1; }
     bo_c->sync_from_device();
-    unpack_c((const int32_t*)bo_c->host_ptr, got.data(), s);
+    unpack_c((const int32_t*)bo_c->host_ptr, got.data(), s, cores);
 
     long bad = 0;
     for (size_t i = 0; i < ref.size(); ++i)
