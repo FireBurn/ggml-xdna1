@@ -26,6 +26,10 @@ BW=19.1e9; MACC=242e9; OVH=85.3e-6; CU=97e-6
 DERATE=float(os.environ.get("DERATE","2.8"))
 CPU=float(os.environ.get("CPU_GMACS","300"))*1e9
 N=int(os.environ.get("N","512"))
+# NOPAD=1 applies the pre-padding eligibility rules, for measuring what the
+# padding actually bought: K had to be a multiple of 256 outright and a shard's
+# M an exact multiple of 64*cores.
+NOPAD=os.environ.get("NOPAD")=="1"
 
 def rup(v,a): return (v+a-1)//a*a
 def ksup(Mw,Kp,c):
@@ -43,33 +47,66 @@ def rate(M,K,n,Mw,Kp,shards,c):
     t=DERATE*(CU+ab/BW+nb*per)
     return M*K*n/t
 def plan(M,K,n):
+    if NOPAD and (K%256 or M%TILE): return None
     Kp=rup(K,256); best=None
     for s in range(SHARDS,0,-1):
         for c in (4,1):
-            Mw=rup((M+s-1)//s, TILE*c)
-            if (s-1)*Mw>=M: continue
+            if NOPAD:
+                if M%s or (M//s)%(TILE*c): continue
+                Mw=M//s
+            else:
+                Mw=rup((M+s-1)//s, TILE*c)
+                if (s-1)*Mw>=M: continue
             if not ksup(Mw,Kp,c) or not fits(Mw,Kp,c): continue
             r=rate(M,K,n,Mw,Kp,s,c)
             if best is None or r>best[0]: best=(r,s,c,Mw,Kp)
     return best
 
+def field(r, suffix, dflt=0):
+    for k in r.fields:
+        if k.endswith(suffix):
+            try: return int(r.fields[k].parts[-1][0])
+            except Exception: return dflt
+    return dflt
+
 for path in sys.argv[1:]:
     r=GGUFReader(path); on=Counter(); off=Counter(); won=woff=0
+    n_used = field(r, "expert_used_count", 1) or 1
     for t in r.tensors:
         sh=tuple(int(x) for x in t.shape)
         if "norm" in t.name or len(sh)<2: continue
         if len(sh)==2: K,M,ne=sh[0],sh[1],1
         elif len(sh)==3: K,M,ne=sh[0],sh[1],sh[2]
         else: continue
-        p=plan(M,K,N)
-        params=M*K*ne
-        if p and p[0]>=CPU: on[(M,K,ne,p[1],p[2])]+=1; won+=params
+
+        # Weight the tensor by the MACs it actually costs in one prefill, not
+        # by its parameter count. The two differ enormously at the ends of the
+        # model: token_embd is a GET_ROWS lookup and is never a matmul at all,
+        # and the LM head runs after ggml_get_rows has cut the batch down to
+        # n_outputs -- one column in a prefill. Counting parameters made
+        # Gemma-4 look 41% covered when almost every MAC it performs is on the
+        # NPU, because half its parameters are a vocabulary table.
+        if "token_embd" in t.name:
+            continue                      # embedding lookup, not a matmul
+        if t.name.startswith("output.") or t.name == "output.weight":
+            n_cols = 1                    # LM head, one output row per prefill
+        elif ne > 1:
+            n_cols = max(1, N * n_used // ne)   # MoE: routing splits the batch
+        else:
+            n_cols = N
+        # Each token visits n_used experts, so a MoE tensor costs that many
+        # times the dense per-token work, spread over ne separate GEMMs.
+        macs = M * K * (N * n_used if ne > 1 else n_cols)
+
+        p=plan(M,K,n_cols)
+        if p and p[0]>=CPU: on[(M,K,ne,p[1],p[2])]+=1; won+=macs
         else:
             why = "no valid plan" if not p else f"{p[0]/1e9:.0f} GMAC/s < {CPU/1e9:.0f}"
-            off[(M,K,ne,why)]+=1; woff+=params
+            off[(M,K,ne,why)]+=1; woff+=macs
     tot=won+woff
     print(f"\n=== {os.path.basename(path)}  (N={N}, gate {CPU/1e9:.0f} GMAC/s) ===")
-    print(f"offloaded: {won/1e9:.2f} G of {tot/1e9:.2f} G params ({100*won/max(1,tot):.0f}%), {len(on)} shapes")
+    print(f"offloaded: {won/1e12:.2f} of {tot/1e12:.2f} TMAC per prefill "
+          f"({100*won/max(1,tot):.1f}%), {len(on)} shapes")
     for (M,K,ne,s,c),n_ in sorted(on.items(), key=lambda x:-x[1]):
         e=f" x{ne} experts" if ne>1 else ""
         print(f"  NPU {M:7d} x {K:-6d}{e:12s} x{n_:<4d} {s}x{c} = {s*c:2d} tiles")

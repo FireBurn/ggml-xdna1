@@ -128,22 +128,51 @@ Three things decide whether a shape is eligible at all:
    ~19 GB/s through the shim against ~65 GB/s of DDR5, so single-token decode
    cannot win regardless of kernel quality.
 
-Padding is what made the coverage general. Before it, K had to be a multiple of
-256 outright, which excluded whole model families:
+Measured as a share of the multiply-accumulates one prefill performs -- which
+is the thing that costs time, and is *not* the same as a share of parameters:
 
-| model | eligible weights, before | after |
+| model | offloadable | after the gate |
 | :-- | --: | --: |
-| Gemma-2-2B | 77% | 100% |
-| Qwen3.8-27B | 23% | 91% |
-| gpt-oss-20B (MoE) | 16% | 94% |
-| SmolLM2-135M | 20% | 100% |
+| Gemma-2-2B | 100% | 100% |
+| Gemma-4-E2B | 100% | 96.8% |
+| Qwen3.8-27B | 100% | 99.9% |
+| gpt-oss-20B (MoE) | 100% | 97.3% |
+| SmolLM2-135M | 100% | 0% |
 
-Two structural limits remain. **Vocabulary projections** (`256000 x 2304`,
-`262144 x 8960`) are far too large for one dispatch and are not worth chunking
--- prefill only applies them to the last token. And **the packed INT8 weight
-cache costs one byte per parameter**, against roughly half that for Q4_K_M, so
-offloading a model roughly doubles its resident footprint. That is bounded, not
-unbounded: see `XDNA1_CACHE_MB` below.
+**The hardware can now express every matmul these models perform.** The second
+column is the gate declining small shapes it would lose on -- and for SmolLM2,
+declining all of them, because at 135M parameters no shape is big enough for the
+NPU to beat eight CPU cores. That is the intended answer, not a coverage gap.
+
+Zero padding is what closed it, and it mattered enormously for models whose
+hidden size is not a multiple of 256:
+
+```
+gpt-oss-20B    9.3% -> 100%      (K=2880)
+SmolLM2-135M  25.0% -> 100%      (K=576)
+```
+
+Do not confuse any of this with a share of *parameters*, which is badly
+misleading at the ends of the model -- Gemma-4 looks 41% covered by parameter
+count because more than half its parameters are a 262144-row vocabulary table,
+and that table is a `GET_ROWS` lookup, never a matmul at all. The LM head *is* a
+matmul, but `ggml_get_rows` cuts the batch down to `n_outputs` before it
+(`gemma2.cpp:116`), so in a prefill it runs on a single column and accounts for
+roughly 0.01% of the work. Those two are the only tensors too large for one
+dispatch, and offloading them would gain nothing.
+
+`kernel/model_coverage.py` reports this for any GGUF without running a prefill.
+
+What is *not* covered, and is not a weight: the attention matmuls (Q·Kᵀ and
+·V) are 3-D, one batch per head, with both operands activations, so there is
+nothing to cache and they are rejected by `supports_op`. They are ~3% of prefill
+MACs at 512 tokens but grow with the square of context, so they are the next
+real target, not the vocabulary.
+
+One real cost remains: **the packed INT8 weight cache costs one byte per
+parameter**, against roughly half that for Q4_K_M, so offloading a model roughly
+doubles its resident footprint (Gemma-2-2B: 2733 MiB peak RSS on the CPU, 5058
+MiB with the NPU). That is bounded, not unbounded -- see `XDNA1_CACHE_MB`.
 
 ## Environment variables
 
