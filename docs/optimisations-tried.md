@@ -533,3 +533,54 @@ a second C tile. Cutting it means a wide accumulator holding several C tiles in
 core memory -- which is already recorded above as measured and 21% slower. That
 measurement predates the four-core kernel and the shim B replay, so it is the
 one rejected idea worth re-testing before concluding the device side is done.
+
+## The wide accumulator, re-tested on the four-core kernel: still no
+
+A is 278 us of an 861 us dispatch because the core walks (mt, nt, kt) with
+nt = 1, so the whole of A is re-read from DDR once per 64-column block -- eight
+times for a 512-token prefill. Holding nt C tiles live and reusing each A tile
+across them halves that for nt = 2. This is recorded above as measured and 21%
+slower, but that predates the four-core kernel and the shim B replay, and one
+rejected idea (B replay) had already turned out right once the mechanism
+changed. So it was worth re-testing.
+
+It is still slower, by less: **5.9%**.
+
+```
+M=2304 K=2304, four cores, same total work
+  nt = 1, N=64    853.6 us x2 = 1707.2 us
+  nt = 2, N=128              = 1808.4 us
+```
+
+The reason is core memory, and it is a hard wall. A C tile is 16 KB against
+64 KB of core data memory, so two live C tiles are 32 KB before A or B get
+anything. At A depth 2 + B depth 2 + C depth 2 the compiler cannot place the
+buffers at all ("allocated buffers exceeded available memory"), and the only
+configuration that builds is A single-buffered. That is what costs the 5.9%:
+the A DMA stops overlapping compute, and half as many A bytes that do not
+overlap is worse than twice as many that do.
+
+`--nt` is kept in the generator, and `XDNA1_TIME_ANYWAY=1` in test-gemm lets a
+kernel be timed before its host packing exists, which is how this was decided
+without writing the nt-aware pack/unpack first.
+
+## The rule these five measurements are all instances of
+
+Five dataflow changes have now been measured, and they separate cleanly:
+
+| change | what it traded | result |
+| :-- | :-- | --: |
+| deeper ObjectFifo buffering | nothing | flat |
+| A tile reuse across N-tiles (1 core) | overlap for bytes | -21% |
+| A tile reuse across N-tiles (4 cores) | overlap for bytes | -5.9% |
+| MemTile B replay | overlap for bytes | -19.6% |
+| **shim B replay** | **nothing -- host copies only** | **+3.7%** |
+
+Every attempt that bought fewer bytes with less overlap lost. The one that won
+did not touch the device's overlap at all: it moved the same bytes on the same
+schedule and simply stopped the host copying them first.
+
+The device is DMA-bound but *latency*-bound within that, not
+bandwidth-bound. Anything that idles a DMA queue to save traffic will lose,
+and the remaining device time is not reachable by rearranging the dataflow the
+64 KB core allows.

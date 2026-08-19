@@ -112,7 +112,12 @@ int main(int argc, char** argv) {
         }
     printf("%s  M=%d K=%d N=%d  cols=%d  %ld/%zu mismatches\n",
            bad ? "FAIL" : "PASS", s.M, s.K, s.N, cols, bad, ref.size());
-    if (bad) return 1;
+    // XDNA1_TIME_ANYWAY lets a kernel be timed before its host-side layout
+    // exists -- useful for deciding whether a dataflow change is worth the
+    // packing work it would need. The buffers are sized from the shape and the
+    // kernel transfers no more than that, so the dispatch is safe; only the
+    // contents are meaningless.
+    if (bad && !getenv("XDNA1_TIME_ANYWAY")) return 1;
 
     auto t0 = std::chrono::high_resolution_clock::now();
     for (int i = 0; i < iters; ++i) {
