@@ -288,3 +288,61 @@ scaling is real rather than an artefact of how it was measured. Whatever makes a
 backend dispatch slower than the identical `test-gemm` dispatch is inside the
 backend's own dispatch loop, not in the driver or the firmware's handling of
 concurrent contexts.
+
+## The 2.8x is closed, and test-gemm is no longer the yardstick
+
+Re-measured on the current backend rather than the one that raised the
+question. Gemma-2-2B, pp512, gate 600, so two shapes are offloaded and each
+dispatch has an exact `test-gemm` equivalent:
+
+```
+                        per dispatch   waits/prefill
+9216x2304 -> 2304x2304    1041 us          416
+2304x9216 ->  768x9216    1110 us          208
+
+predicted from test-gemm   664 ms/prefill
+measured (hw counter)      492 ms/prefill      0.74x
+```
+
+The backend is now **faster** than issuing the same dispatches from
+`test-gemm`, not 2.8x slower. That is not a mystery: the backend double buffers
+B and overlaps the next block's pack, upload and submit with the current block's
+execution, and `test-gemm` serialises them. So `test-gemm`'s us/dispatch is an
+upper bound on a well-pipelined loop, not a target, and the old comparison was
+measuring the pipeline's absence.
+
+Whatever the original 2.8x was, four core tiles per column and the software
+pipelined block loop account for it. The question should not be carried forward.
+
+## Where a prefill goes now, and the next target
+
+Same run, per prefill (profile counters halved -- llama-bench runs one warmup):
+
+```
+device (hw)                     492 ms   37%
+our host-side work              350 ms   26%   B-up 128, A-up 82, B-pack 66,
+                                                act-quant 33, output 41
+llama.cpp, everything declined  493 ms   37%
+                              -------
+prefill wall                   1335 ms
+```
+
+The largest single item we control is **B-up, and almost all of it is
+replication**. The core wants a B tile on every (mt, nt, kt) step, so the host
+memcpys each block's B once per M-tile group:
+
+```
+9216x2304  B repeated 9x   2.21 GB/prefill
+2304x9216  B repeated 3x   1.10 GB/prefill
+                           3.31 GB/prefill of memcpy, 128 ms
+```
+
+Deleting it was measured before at 10% and the measurement still stands, but it
+needs the kernel to re-read one B tile out of the MemTile rather than have the
+host send it nine times -- an ObjectFifo `repeat_count` on the B stream, which
+means going back to mlir-aie and regenerating the templates.
+
+A-up (82 ms) is second and is harder: it is re-uploading packed weights because
+four shards cycle two shapes through one device buffer, and weights cannot be
+made device-resident (`CREATE_BO` above 64 MB fails with `ENOSPC` against ~900 MB
+of packed weights).
