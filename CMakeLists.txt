@@ -26,7 +26,7 @@ endif()
 find_package(Threads REQUIRED)
 
 # --- core: DRM driver + host tiling, no ggml dependency -----------------------
-add_library(xdna1-core STATIC src/xdna1-driver.cpp src/xdna1-tiling.cpp)
+add_library(xdna1-core STATIC src/xdna1-driver.cpp src/xdna1-tiling.cpp src/xdna1-kernel.cpp)
 target_include_directories(xdna1-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(xdna1-core PUBLIC Threads::Threads)
 

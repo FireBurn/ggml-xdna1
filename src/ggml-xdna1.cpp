@@ -13,6 +13,7 @@
 #include "ggml-xdna1.h"
 #include "xdna1-driver.h"
 #include "xdna1-tiling.h"
+#include "xdna1-kernel.h"
 
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -159,58 +160,26 @@ struct xdna1_context {
     std::vector<float>   bscale;
     std::vector<int8_t>  bblock;   // one packed B block, shared by all shards
 
+    // Per-context device buffer capacities. A shape whose dispatch does not fit
+    // these must not be offloaded: the kernel's DMA lengths come from the
+    // shape, so an oversized dispatch reads past the buffer and hangs the NPU.
+    size_t cap_a = 0, cap_b = 0, cap_c = 0;
     int  min_batch = 64;
     bool ok = false;
     std::mutex mtx;
 };
 
-std::vector<uint8_t> read_file(const std::string& p) {
-    std::ifstream f(p, std::ios::binary | std::ios::ate);
-    if (!f) return {};
-    size_t n = f.tellg();
-    f.seekg(0);
-    std::vector<uint8_t> v(n);
-    f.read(reinterpret_cast<char*>(v.data()), n);
-    return v;
-}
-
-// Reads kernels/gemm_<M>x<K>x<N>/{main.pdi,insts.bin}
-std::vector<Kernel> discover_kernels(const std::string& dir) {
-    std::vector<Kernel> out;
-    DIR* d = opendir(dir.c_str());
-    if (!d) return out;
-    while (dirent* e = readdir(d)) {
-        int M, K, N;
-        if (sscanf(e->d_name, "gemm_%dx%dx%d", &M, &K, &N) != 3) continue;
-        // Require an exact name match, so experimental variants such as
-        // gemm_2304x2304x64_c4 are not silently picked up -- multi-core
-        // kernels currently hang the NPU (see README).
-        char canon[64];
-        snprintf(canon, sizeof(canon), "gemm_%dx%dx%d", M, K, N);
-        if (strcmp(canon, e->d_name) != 0) continue;
-        if (N != TILE) continue;  // only N == 64 kernels are usable here
-        if (dispatch_bytes(M, K, N) > HEAP_BYTES) {
-            XDNA1_LOG("skipping %s: needs %zu MiB of the %zu MiB device heap",
-                      e->d_name, dispatch_bytes(M, K, N) >> 20, HEAP_BYTES >> 20);
-            continue;
-        }
-        Kernel k;
-        k.M = M; k.K = K; k.N = N;
-        k.pdi   = read_file(dir + "/" + e->d_name + "/main.pdi");
-        k.insts = read_file(dir + "/" + e->d_name + "/insts.bin");
-        // b_elems.txt records the B stream length. Older kernels without it
-        // replicate B per M-tile, so fall back to that.
-        auto be = read_file(dir + "/" + e->d_name + "/b_elems.txt");
-        k.b_elems = be.empty()
-            ? (size_t)M * K
-            : (size_t)strtoull(std::string(be.begin(), be.end()).c_str(), nullptr, 10);
-        if (!k.pdi.empty() && !k.insts.empty()) out.push_back(std::move(k));
-    }
-    closedir(d);
-    std::sort(out.begin(), out.end(), [](const Kernel& a, const Kernel& b) {
-        return std::tie(a.K, a.M) < std::tie(b.K, b.M);
-    });
-    return out;
+// Kernels are synthesised from a built-in template (see xdna1-kernel.h), so
+// there is no kernel directory, no build step per shape, and no mlir-aie at
+// deploy time. Shapes are registered lazily as the model asks for them.
+// With kernels synthesised on demand there is no shape catalogue to search:
+// a shard uses a kernel for exactly its own M. It must still fit the device
+// buffers -- see xdna1_context::cap_a.
+bool dispatch_fits(const xdna1_context* ctx, int64_t M, int64_t K) {
+    const size_t a = (size_t)M * K;                       // packed A, bytes
+    const size_t b = a;                                   // B replicated per M-tile
+    const size_t c = (size_t)M * TILE * sizeof(int32_t);
+    return a <= ctx->cap_a && b <= ctx->cap_b && c <= ctx->cap_c;
 }
 
 const Kernel* find_kernel(const xdna1_context* ctx, int64_t M, int64_t K) {
@@ -218,33 +187,46 @@ const Kernel* find_kernel(const xdna1_context* ctx, int64_t M, int64_t K) {
     return nullptr;
 }
 
-// Best kernel for a shard that must cover Mw rows: the largest M a kernel
-// exists for that divides Mw. The shard then dispatches Mw/Mk times, which is
-// how B can be MemTile-staged -- staging costs BD IDs in proportion to the
-// kernel's M, so a smaller M is what makes it legal at all.
-const Kernel* pick_kernel(const xdna1_context* ctx, int64_t Mw, int64_t K) {
-    // Fewest dispatches first: chunking M costs a fixed ~85 us submit plus a
-    // weight upload per chunk, and measurement showed that outweighs the DMA
-    // saved by MemTile-staging B. Only when the chunk count ties does staging
-    // decide, which is exactly when staging is free.
-    const Kernel* best = nullptr;
-    int64_t best_chunks = 0;
-    for (const auto& k : ctx->kernels) {
-        if (k.K != K || Mw % k.M != 0) continue;
-        const int64_t chunks = Mw / k.M;
-        if (!best || chunks < best_chunks) { best = &k; best_chunks = chunks; continue; }
-        if (chunks > best_chunks) continue;
-        const bool k_staged = k.b_elems < (size_t)k.M * k.K;
-        const bool b_staged = best->b_elems < (size_t)best->M * best->K;
-        if (k_staged && !b_staged) best = &k;
+// Synthesises the kernel for a shape and registers it as a compute unit on
+// every context, if it is not registered already. Called from mul_mat, so a
+// model pays this once per distinct GEMM shape.
+const Kernel* ensure_kernel(xdna1_context* ctx, int64_t M, int64_t K) {
+    if (const Kernel* k = find_kernel(ctx, M, K)) return k;
+    if (!kernel_shape_supported(M, K, TILE) || !dispatch_fits(ctx, M, K)) return nullptr;
+    if (ctx->kernels.size() >= MAX_CUS) {
+        XDNA1_LOG("cannot add %lldx%lld: already at the %zu compute-unit limit",
+                  (long long)M, (long long)K, MAX_CUS);
+        return nullptr;
     }
-    return best;
+
+    KernelBlob blob;
+    if (!synthesise_kernel(M, K, TILE, blob)) return nullptr;
+
+    Kernel k;
+    k.M = (int)M; k.K = (int)K; k.N = TILE;
+    k.pdi = std::move(blob.pdi);
+    k.insts = std::move(blob.insts);
+    k.b_elems = (size_t)M * K;
+    k.cu = (int)ctx->kernels.size();
+    ctx->kernels.push_back(std::move(k));
+
+    std::vector<std::pair<const uint8_t*, size_t>> pdis;
+    for (auto& e : ctx->kernels) pdis.emplace_back(e.pdi.data(), e.pdi.size());
+    for (auto& sh : ctx->shards) {
+        if (sh->drv.load_kernels(pdis) != ctx->kernels.size()) {
+            XDNA1_LOG("failed to register %zu compute units", ctx->kernels.size());
+            ctx->kernels.pop_back();
+            return nullptr;
+        }
+    }
+    return &ctx->kernels.back();
 }
 
 // Largest number of shards this matmul can be split across.
 int shard_count(const xdna1_context* ctx, int64_t M, int64_t K) {
     for (int n = (int)ctx->shards.size(); n > 1; --n)
-        if (M % (n * TILE) == 0 && pick_kernel(ctx, M / n, K)) return n;
+        if (M % (n * TILE) == 0 && kernel_shape_supported(M / n, K, TILE)
+            && dispatch_fits(ctx, M / n, K)) return n;
     return 1;
 }
 
@@ -367,10 +349,10 @@ static bool xdna1_mul_mat(xdna1_context* ctx, const ggml_tensor* src0,
 
     const int nsh = shard_count(ctx, M, K);
     const int64_t Mw = M / nsh;                      // rows per shard
-    const Kernel* kern = pick_kernel(ctx, Mw, K);
+    const Kernel* kern = ensure_kernel(ctx, Mw, K);
     if (!kern) return false;
-    const int64_t Mk = kern->M;                      // rows per dispatch
-    const int64_t chunks = Mw / Mk;                  // dispatches per shard
+    const int64_t chunks = 1;                        // one dispatch covers the shard
+    const int64_t Mk = Mw;
 
     GemmShape full{ (int)M,  (int)K, TILE };         // packing layout for the weight
     GemmShape part{ (int)Mk, (int)K, TILE };         // what one dispatch covers
@@ -614,7 +596,8 @@ static bool xdna1_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op)
     if (b->ne[1] < ctx->min_batch) return false;   // decode stays on the CPU
     // A kernel need only cover a divisor of the per-shard M; the shard chunks.
     const int64_t M = a->ne[1], K = a->ne[0];
-    return pick_kernel(ctx, M / shard_count(ctx, M, K), K) != nullptr;
+    const int64_t Mw = M / shard_count(ctx, M, K);
+    return kernel_shape_supported(Mw, K, TILE) && dispatch_fits(ctx, Mw, K);
 }
 
 static bool xdna1_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
@@ -660,51 +643,26 @@ static bool xdna1_bring_up() {
     if (g_ctx) return g_ctx->ok;
     auto* ctx = new xdna1_context();
 
-    const char* dir = getenv("XDNA1_KERNELS");
-    ctx->kernels = discover_kernels(dir ? dir : "kernels");
-    if (ctx->kernels.empty()) {
-        XDNA1_LOG("no kernels found in %s -- set XDNA1_KERNELS", dir ? dir : "kernels");
-        g_ctx = ctx;
-        return false;
-    }
-    if (ctx->kernels.size() > MAX_CUS) {
-        XDNA1_LOG("%zu kernels found but a hardware context takes at most %zu; "
-                  "using the first %zu. Trim the kernel directory to the shapes "
-                  "your model needs (kernel/shapes_for_model.py).",
-                  ctx->kernels.size(), MAX_CUS, MAX_CUS);
-        ctx->kernels.resize(MAX_CUS);
-    }
     if (const char* mb = getenv("XDNA1_MIN_BATCH")) ctx->min_batch = atoi(mb);
 
     // NPU1 has four columns. Commands serialise within a hardware context but
     // run in parallel across contexts, so take one context per column.
     int want = 4;
-    if (const char* s = getenv("XDNA1_CONTEXTS")) want = std::max(1, atoi(s));
+    if (const char* e = getenv("XDNA1_CONTEXTS")) want = std::max(1, atoi(e));
 
-    std::vector<std::pair<const uint8_t*, size_t>> pdis;
-    for (auto& k : ctx->kernels) pdis.emplace_back(k.pdi.data(), k.pdi.size());
-
-    size_t cap_a = 0, cap_b = 0, cap_c = 0, cap_cstage = 0;
-    for (const auto& k : ctx->kernels) {
-        GemmShape s2{ k.M, k.K, k.N };
-        cap_a = std::max(cap_a, s2.a_elems());
-        cap_b = std::max(cap_b, k.b_elems);
-        cap_c = std::max(cap_c, s2.c_elems() * sizeof(int32_t));
-    }
-    // A shard's C covers its whole M range, which can span several dispatches.
-    for (const auto& k : ctx->kernels)
-        cap_cstage = std::max(cap_cstage, (size_t)k.M * 64 * sizeof(int32_t) * 64);
-    cap_cstage = std::min<size_t>(cap_cstage, 64u << 20);
+    // Sized for the largest dispatch the heap allows, since shapes are not
+    // known until the model runs.
+    const size_t cap_a = 24ull << 20, cap_b = 24ull << 20, cap_c = 8ull << 20;
+    ctx->cap_a = cap_a; ctx->cap_b = cap_b; ctx->cap_c = cap_c;
 
     for (int i = 0; i < want; ++i) {
         auto sh = std::make_unique<Shard>();
         if (!sh->drv.init("/dev/accel/accel0", 1)) break;
-        if (sh->drv.load_kernels(pdis) != ctx->kernels.size()) break;
         sh->bo_a = sh->drv.alloc_bo(cap_a, BoType::Dev);
         sh->bo_b = sh->drv.alloc_bo(cap_b, BoType::Dev);
         sh->bo_c = sh->drv.alloc_bo(cap_c, BoType::Dev);
         if (!sh->bo_a || !sh->bo_b || !sh->bo_c) break;
-        sh->cstage.resize(cap_cstage / sizeof(int32_t));
+        sh->cstage.resize(cap_c / sizeof(int32_t));
         ctx->shards.push_back(std::move(sh));
     }
     if (ctx->shards.empty()) {
@@ -712,14 +670,13 @@ static bool xdna1_bring_up() {
         g_ctx = ctx;
         return false;
     }
-    for (size_t i = 0; i < ctx->kernels.size(); ++i) ctx->kernels[i].cu = (int)i;
     ctx->pool.start((int)ctx->shards.size());
 
     ctx->ok = true;
-    XDNA1_LOG("ready: %zu kernels across %zu hardware contexts, min_batch=%d, "
-              "per-context a/b/c = %zu/%zu/%zu KiB",
-              ctx->kernels.size(), ctx->shards.size(), ctx->min_batch,
-              cap_a / 1024, cap_b / 1024, cap_c / 1024);
+    XDNA1_LOG("ready: %zu hardware contexts, kernels synthesised on demand, "
+              "min_batch=%d, per-context a/b/c = %zu/%zu/%zu MiB",
+              ctx->shards.size(), ctx->min_batch,
+              cap_a >> 20, cap_b >> 20, cap_c >> 20);
     g_ctx = ctx;
     return true;
 }

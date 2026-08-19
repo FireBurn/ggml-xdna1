@@ -47,6 +47,9 @@ public:
     // shapes needs several PDIs; selecting between them per dispatch via the
     // command's CU mask is far cheaper than reconfiguring the context.
     // Returns the number of CUs registered, or 0 on failure.
+    // CONFIG_HWCTX only accepts one CU list per hardware context, so adding a
+    // kernel means tearing the context down and rebuilding it. Buffer objects
+    // belong to the file descriptor, not the context, and survive this.
     size_t load_kernels(const std::vector<std::pair<const uint8_t*, size_t>>& pdis);
 
     std::unique_ptr<BufferObject> alloc_bo(size_t size, BoType type = BoType::Dev);

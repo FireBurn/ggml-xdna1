@@ -17,6 +17,7 @@
 
 #include "xdna1-driver.h"
 #include "xdna1-tiling.h"
+#include "xdna1-kernel.h"
 
 using namespace ggml_xdna1;
 
@@ -31,7 +32,11 @@ static std::vector<uint8_t> slurp(const std::string& p) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 5) { fprintf(stderr, "usage: %s <kernel-dir> <M> <K> <N> [iters] [cols]\n", argv[0]); return 2; }
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s <kernel-dir|-> <M> <K> <N> [iters] [cols]\n"
+                        "  '-' synthesises the kernel from the built-in template\n", argv[0]);
+        return 2;
+    }
     const std::string dir = argv[1];
     GemmShape s{ atoi(argv[2]), atoi(argv[3]), atoi(argv[4]) };
     const int iters = argc > 5 ? atoi(argv[5]) : 100;
@@ -54,15 +59,27 @@ int main(int argc, char** argv) {
 
     Xdna1Driver drv;
     if (!drv.init("/dev/accel/accel0", cols)) return 1;
-    auto pdi  = slurp(dir + "/main.pdi");
-    auto ins  = slurp(dir + "/insts.bin");
+    std::vector<uint8_t> pdi, ins;
+    if (dir == "-") {
+        KernelBlob blob;
+        if (!synthesise_kernel(s.M, s.K, s.N, blob)) {
+            fprintf(stderr, "shape not supported by the template "
+                            "(K must be a multiple of 256)\n");
+            return 2;
+        }
+        pdi = std::move(blob.pdi);
+        ins = std::move(blob.insts);
+    } else {
+        pdi = slurp(dir + "/main.pdi");
+        ins = slurp(dir + "/insts.bin");
+    }
     if (!drv.load_pdi(pdi.data(), pdi.size())) return 1;
 
     auto bo_a = drv.alloc_bo(s.a_elems(), BoType::Dev);
     // b_elems.txt records the B stream length: kernels that stage B in the
     // MemTile need only one copy of the K column, not one per M-tile.
     size_t b_len = s.b_elems();
-    { std::ifstream f(dir + "/b_elems.txt"); if (f) { size_t v; if (f >> v) b_len = v; } }
+    if (dir != "-") { std::ifstream f(dir + "/b_elems.txt"); if (f) { size_t v; if (f >> v) b_len = v; } }
     auto bo_b = drv.alloc_bo(b_len, BoType::Dev);
     auto bo_c = drv.alloc_bo(s.c_elems() * sizeof(int32_t), BoType::Dev);
     if (!bo_a || !bo_b || !bo_c) { fprintf(stderr, "BO allocation failed\n"); return 1; }

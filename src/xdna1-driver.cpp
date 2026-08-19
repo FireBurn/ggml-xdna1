@@ -367,6 +367,27 @@ bool Xdna1Driver::load_pdi(const uint8_t* pdi_data, size_t pdi_size) {
 size_t Xdna1Driver::load_kernels(const std::vector<std::pair<const uint8_t*, size_t>>& pdis) {
     if (!m_initialized || pdis.empty()) return 0;
 
+    // Rebuild the hardware context: its CU list cannot be replaced in place.
+    if (m_hwctx_handle) {
+        for (int i = 0; i < 4; ++i) { m_exec_bo[i].reset(); m_inst_bo[i].reset(); }
+        amdxdna_drm_destroy_hwctx dctx = { m_hwctx_handle, 0 };
+        ioctl(m_fd, DRM_IOCTL_AMDXDNA_DESTROY_HWCTX, &dctx);
+        m_hwctx_handle = 0;
+
+        amdxdna_qos_info qos = {};
+        qos.priority = 0x200;
+        amdxdna_drm_create_hwctx ctx = {};
+        ctx.qos_p = reinterpret_cast<uintptr_t>(&qos);
+        ctx.num_tiles = 4;
+        if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_CREATE_HWCTX, &ctx) != 0) {
+            std::cerr << "[ggml-xdna1] CREATE_HWCTX (rebuild) failed: "
+                      << strerror(errno) << std::endl;
+            return 0;
+        }
+        m_hwctx_handle = ctx.handle;
+        m_syncobj_handle = ctx.syncobj_handle;
+    }
+
     m_pdi_bos.clear();
     for (const auto& p : pdis) {
         auto bo = alloc_bo(p.second, BoType::Dev);
