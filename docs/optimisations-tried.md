@@ -239,3 +239,52 @@ carry a generation number. 365/365 `MUL_MAT` and 872/872 `MUL_MAT_ID` pass.
 The lesson is not about pointers. It is that "the benchmark ran and the number
 looked plausible" had been the correctness signal for these paths, and it cannot
 distinguish a correct result from a stale one.
+
+## Attention is not the next target after all
+
+The attention matmuls looked like the obvious remaining work: 3-D, one batch per
+head, rejected by `supports_op`, and growing with the square of context (2.6% of
+Gemma-2-2B's prefill MACs at 512 tokens, 9.7% at 2048, 17.7% at 4096). Mapping
+them onto the existing pipeline is straightforward -- one GEMM per head, exactly
+as MUL_MAT_ID does per expert.
+
+Measured, on the same machine in the same minute, they are hopeless. A head of
+Gemma-2-2B attention is 8.39 MMAC, and that is far too little work to amortise
+one dispatch:
+
+| shape | what it is | 4 cores |
+| :-- | :-- | --: |
+| 2304 x 2304 x 64 | a real weight matmul | **307 GMAC/s** |
+| 768 x 2304 x 64 | a real weight matmul | 223 GMAC/s |
+| 256 x 512 x 64 | attention, one head | 24 GMAC/s |
+| 512 x 256 x 64 | attention, one head | 6 GMAC/s |
+
+13x to 50x worse than the weight shapes it would be competing with, and a
+prefill needs 26 layers x 8 heads x 8 blocks x 2 = 3328 of them. Even at the
+better of the two rates that is ~0.3 s of device time against ~0.06 s for the
+CPU to do all of attention. It is 5x slower for 2.6% of the work.
+
+Note also that 512x256x64 is *slower* on four cores (1346 us) than on one
+(750 us): with M=512 each core gets two M-tiles and K=256 is only four
+accumulation steps, so the MemTile staging costs more than the extra cores
+return. Small shapes do not merely fail to benefit from the wider kernel.
+
+So attention is blocked by the same thing everything else is: per-dispatch
+overhead. It is not a separate piece of work.
+
+## The 2.8x is not contention between hardware contexts
+
+First hypothesis eliminated. `test-gemm` uses one hardware context and the
+backend uses four, so if the firmware serialised submissions across contexts
+each would see several times the latency. It does not:
+
+```
+2304x2304x64, 4 cores, one context alone     1354 us/dispatch
+the same, four processes concurrently        1396 / 1310 / 1775 / 1463
+```
+
+No meaningful inflation, which also independently confirms the 4.05x column
+scaling is real rather than an artefact of how it was measured. Whatever makes a
+backend dispatch slower than the identical `test-gemm` dispatch is inside the
+backend's own dispatch loop, not in the driver or the firmware's handling of
+concurrent contexts.
