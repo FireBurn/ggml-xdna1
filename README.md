@@ -47,11 +47,11 @@ of every NPU run so drift would show:
 
 | model | prompt | CPU (8 threads) | XDNA1 | ratio |
 | :-- | --: | --: | --: | --: |
-| Gemma-2-2B | pp512 | 295.3 t/s | **383.8 t/s** | **1.30x** |
-| Gemma-4-E2B | pp512 | 293.5 t/s | **350.4 t/s** | **1.19x** |
+| Gemma-2-2B | pp512 | 293.4 t/s | **393.7 t/s** | **1.34x** |
+| Gemma-4-E2B | pp512 | 291.2 t/s | **357.7 t/s** | **1.23x** |
 | Gemma-4-E2B | pp1024 | 285.7 t/s | **340.1 t/s** | **1.19x** |
 | SmolLM2-135M | pp512 | 2906 t/s | 3022 t/s | 1.04x |
-| Gemma-4-E2B | pp128 | 296.0 t/s | 274.8 t/s | 0.93x |
+| Gemma-4-E2B | pp128 | 292.0 t/s | 276.3 t/s | 0.95x |
 
 **These CPU baselines are ~25% higher than earlier revisions of this file
 reported** (236 t/s for Gemma-2, 234 for Gemma-4). That is llama.cpp's CPU
@@ -390,6 +390,25 @@ kernels. Recovery needs a driver rebind:
 sudo sh -c 'echo 0000:c6:00.1 > /sys/bus/pci/drivers/amdxdna/unbind'
 sudo sh -c 'echo 0000:c6:00.1 > /sys/bus/pci/drivers/amdxdna/bind'
 ```
+
+### `RLIMIT_MEMLOCK` looks exactly like a wedged NPU
+
+The driver pins the 64 MB device heap, so if `ulimit -l` is below that every
+allocation fails:
+
+```
+[ggml-xdna] Failed to mmap DEV_HEAP: Resource temporarily unavailable
+```
+
+That is `EAGAIN`, it survives a driver rebind, and `dmesg` shows nothing new --
+so it reads as a hung device. It is not. Check `ulimit -l` first; the same
+binary run under `sudo` works immediately, which is the quickest way to tell the
+two apart.
+
+On this machine `/etc/security/limits.d/99-npu.conf` sets memlock unlimited but
+PipeWire's `20-pw-defaults.conf` sets `* - memlock 8192`, and 8 MB is what
+`pam_limits` leaves in place. Raise the limit for the session that runs the
+backend.
 
 ### `supports_op` must not depend on batch size
 

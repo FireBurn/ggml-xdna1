@@ -21,6 +21,7 @@ from aie.iron.controlflow import range_
 from aie.iron.kernels import mm
 from aie.iron.device.tile import Tile
 import aie.iron.device as dev
+from aie.helpers.taplib import TensorAccessPattern
 from aie.utils.compile import compile_mlir_module
 
 T = 64
@@ -34,7 +35,7 @@ T = 64
 MEMTILE = 448 * 1024
 
 
-def build(M, K, N, NC, outdir, verbose=True, stage_b=False):
+def build(M, K, N, NC, outdir, verbose=True, stage_b=False, tap_b=False):
     assert M % (T * NC) == 0 and K % T == 0 and N == T
     out = Path(outdir).resolve(); out.mkdir(parents=True, exist_ok=True)
     device = dev.from_name("npu1", n_cols=1)
@@ -91,7 +92,13 @@ def build(M, K, N, NC, outdir, verbose=True, stage_b=False):
                for i in range(NC)]
 
     a_len = groups * n_kt * NC * T * T
-    b_len = (n_kt * T * T) if staged else (groups * n_kt * T * T)
+    # tap_b: leave B replication to the shim DMA instead of the host. The core
+    # still consumes groups*n_kt tiles, but a stride-0 outer dimension makes the
+    # descriptor re-read the same K column every group, so the host uploads it
+    # once. Unlike the MemTile replay this adds no L2 hop -- the DMA moves the
+    # same bytes it always did, from a smaller buffer.
+    replay = tap_b and not staged and groups > 1
+    b_len = (n_kt * T * T) if (staged or replay) else (groups * n_kt * T * T)
     c_len = groups * NC * T * T
     a_s = np.ndarray[(a_len,), np.dtype[np.int8]]
     b_s = np.ndarray[(b_len,), np.dtype[np.int8]]
@@ -101,7 +108,13 @@ def build(M, K, N, NC, outdir, verbose=True, stage_b=False):
     with rt.sequence(a_s, b_s, c_s) as (a, b, c):
         rt.start(*workers)
         rt.fill(of_a.prod(), a)
-        rt.fill(of_b_src.prod(), b)
+        if replay:
+            rt.fill(of_b_src.prod(), b,
+                    tap=TensorAccessPattern(tensor_dims=[b_len], offset=0,
+                                            sizes=[groups, n_kt, 1, T * T],
+                                            strides=[0, T * T, 0, 1]))
+        else:
+            rt.fill(of_b_src.prod(), b)
         rt.drain(of_c.cons(), c, wait=True)
 
     mod = Program(device, rt).resolve_program()
@@ -113,14 +126,17 @@ def build(M, K, N, NC, outdir, verbose=True, stage_b=False):
     if verbose:
         print(f"[col4] M={M} K={K} N={N} cores={NC} groups={groups}  "
               f"A={a_len/1e6:.2f}MB B={b_len/1e6:.2f}MB C={c_len*4/1e6:.2f}MB"
-              f"{'  (B staged in MemTile)' if staged else ''}")
+              f"{'  (B staged in MemTile)' if staged else ''}"
+              f"{'  (B replayed by shim DMA)' if replay else ''}")
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("-M", type=int, default=1536); p.add_argument("-K", type=int, default=1536)
     p.add_argument("-N", type=int, default=64);   p.add_argument("-c", "--cores", type=int, default=4)
     p.add_argument("-o", "--outdir", default="./col4")
+    p.add_argument("--tap-b", action="store_true",
+                   help="replay B from a stride-0 shim descriptor instead of the host copying it")
     p.add_argument("--stage-b", action="store_true",
                    help="replay B from the MemTile instead of the host sending it per group")
     a = p.parse_args()
-    build(a.M, a.K, a.N, a.cores, a.outdir, stage_b=a.stage_b)
+    build(a.M, a.K, a.N, a.cores, a.outdir, stage_b=a.stage_b, tap_b=a.tap_b)

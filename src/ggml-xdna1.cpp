@@ -461,7 +461,9 @@ const Kernel* ensure_kernel(xdna1_context* ctx, int64_t M, int64_t K, int cores)
     k.M = (int)M; k.K = (int)K; k.N = TILE; k.cores = cores;
     k.pdi = std::move(blob.pdi);
     k.insts = std::move(blob.insts);
-    k.b_elems = (size_t)M * K / cores;
+    // Four cores replay one K column from the shim descriptor, so the host
+    // uploads a single column whatever M is; one core needs it per M-tile.
+    k.b_elems = cores > 1 ? (size_t)K * TILE : (size_t)M * K;
     k.cu = (int)ctx->kernels.size();
     ctx->kernels.push_back(std::move(k));
 

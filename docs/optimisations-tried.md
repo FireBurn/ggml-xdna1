@@ -433,3 +433,49 @@ the block loop where there is no device work to hide it. Across the pool it is
 about 1 ms.
 
 Together with the stable-answer fix, pp128 went from 0.72x to 0.93x.
+
+## Replaying B from the shim descriptor: the same idea, and it works
+
+The MemTile replay above was rejected at 19.6% slower. A stride-0 access
+pattern on the **shim** descriptor is the same idea by a different route, and it
+is the one that works. The core still consumes `groups * n_kt` B tiles; the
+outer dimension of the shim BD has stride 0, so the DMA re-reads one K column
+per group straight from DDR:
+
+```python
+tap=TensorAccessPattern(tensor_dims=[b_len], offset=0,
+                        sizes=[groups, n_kt, 1, 64*64],
+                        strides=[0, 64*64, 0, 1])
+```
+
+M=2304 K=2304, four cores, nine groups:
+
+```
+              B uploaded      us/dispatch
+plain          1327104 B         894.5
+tap-b           147456 B         861.6      3.7% faster
+```
+
+Nine times less host upload *and* slightly quicker, against the MemTile version
+which was nine times less and a fifth slower. The difference is the L2 hop: the
+MemTile version stages the column into L2 and replays from there, adding
+latency; the shim version moves exactly the bytes it always did, from a smaller
+buffer. Reducing DDR traffic was never the point -- the DMA still reads the
+column `groups` times either way. The point is that the *host* stops copying it.
+
+It also has none of the MemTile version's limits: no 448 KB column ceiling, and
+no BD-ID ceiling at seven groups. 2304x2304 (nine groups) and 768x9216
+(K=9216) both build, and those are exactly the two shapes Gemma-2 offloads.
+
+The instruction stream stays 420 bytes and the PDI is **byte-identical**, so
+the synthesiser needed one more patch point rather than a new template:
+
+```
+inst uint16 @153 = K*64/1024          (B, one column, was M*K/cores/1024)
+inst uint8  @250 = M/(64*cores) - 1   (replay count; new)
+```
+
+Measured end to end on Gemma-2-2B pp512: B upload 257 ms -> 50 ms, and
+1.30x -> 1.34x against the CPU backend. A-up is now the largest host item at
+171 ms, and it is the one that cannot be removed the same way -- it is
+different bytes every matmul, not the same bytes repeated.

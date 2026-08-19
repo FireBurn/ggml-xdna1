@@ -16,6 +16,10 @@ constexpr size_t PDI_MT_OFF = 1592;
 constexpr size_t INS_A_OFF  = 33;
 constexpr size_t INS_B_OFF  = 153;
 constexpr size_t INS_C_OFF  = 273;
+// Four-core only: the B descriptor's outer dimension repeats one K column once
+// per group with a zero stride, so the shim re-reads it instead of the host
+// sending it groups times. Byte, not uint16 -- groups is bounded by MAX_MT.
+constexpr size_t INS_B_REPEAT_OFF = 250;
 
 // The template's accumulation loop is pipelined four deep, so the iteration
 // count must be a multiple of 4. Anything else silently computes the wrong
@@ -38,7 +42,10 @@ bool kernel_shape_supported(int64_t M, int64_t K, int64_t N, int cores) {
     // Transfer lengths are uint16 counts of KiB.
     const uint64_t a_kib = (uint64_t)M * K >> 10;
     const uint64_t c_kib = (uint64_t)M * N * sizeof(int32_t) >> 10;
-    return a_kib && a_kib <= 0xFFFF && c_kib && c_kib <= 0xFFFF;
+    if (!a_kib || a_kib > 0xFFFF || !c_kib || c_kib > 0xFFFF) return false;
+    // The B replay count is one byte wide.
+    if (cores > 1 && mt - 1 > 0xFF) return false;
+    return true;
 }
 
 bool synthesise_kernel(int64_t M, int64_t K, int64_t N, KernelBlob& out, int cores) {
@@ -63,14 +70,18 @@ bool synthesise_kernel(int64_t M, int64_t K, int64_t N, KernelBlob& out, int cor
         std::memcpy(&out.pdi[PDI_MT_OFF + base], &mt_imm, sizeof(mt_imm));
     }
 
-    // A carries every M-tile; B is fetched once per core group rather than
-    // once per M-tile, so it is `cores` times smaller than A.
+    // A carries every M-tile. The four-core stream sends B once -- a single K
+    // column -- and a zero-stride outer dimension in its descriptor replays it
+    // for each of the M/(64*cores) groups, so the host does not copy it. The
+    // one-core stream has no such descriptor and still needs B replicated to
+    // the same length as A.
     const uint16_t a_kib = (uint16_t)((uint64_t)M * K >> 10);
-    const uint16_t b_kib = (uint16_t)((uint64_t)M * K / cores >> 10);
+    const uint16_t b_kib = multi ? (uint16_t)((uint64_t)K * TILE >> 10) : a_kib;
     const uint16_t c_kib = (uint16_t)((uint64_t)M * N * sizeof(int32_t) >> 10);
     std::memcpy(&out.insts[INS_A_OFF], &a_kib, sizeof(a_kib));
-    std::memcpy(&out.insts[INS_B_OFF], multi ? &b_kib : &a_kib, sizeof(a_kib));
+    std::memcpy(&out.insts[INS_B_OFF], &b_kib, sizeof(b_kib));
     std::memcpy(&out.insts[INS_C_OFF], &c_kib, sizeof(c_kib));
+    if (multi) out.insts[INS_B_REPEAT_OFF] = (uint8_t)(M / TILE / cores - 1);
     return true;
 }
 

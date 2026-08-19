@@ -63,9 +63,12 @@ void pack_b(const int8_t* B, int8_t* dst, const GemmShape& s, int cores = 1);
 // C is written row-major [M][N].
 void unpack_c(const int32_t* src, int32_t* C, const GemmShape& s, int cores = 1);
 
-// Elements the B stream needs for a given core count.
+// Elements the B stream needs for a given core count. The four-core kernel's
+// shim descriptor replays one K column per group, so the host sends exactly one
+// column however large M is; the one-core kernel has no such descriptor and
+// needs B replicated per M-tile.
 static inline size_t b_stream_elems(const GemmShape& s, int cores) {
-    return s.b_elems() / (size_t)cores;
+    return cores > 1 ? (size_t)s.kt() * XDNA1_TILE * XDNA1_TILE : s.b_elems();
 }
 
 } // namespace ggml_xdna1
