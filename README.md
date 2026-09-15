@@ -93,7 +93,7 @@ throughput will look like a normal CPU run rather than an error.
 ### What to expect
 
 Prefill is faster; **generation is not, by design**. Decode is a single column
-per step, far below `XDNA1_MIN_BATCH`, and the NPU reaches ~19 GB/s through the
+per step, far below `XDNA1_MIN_BATCH`, and the NPU reaches ~13.5 GB/s through the
 shim against ~65 GB/s of DDR5 for the CPU, so it cannot win at any kernel
 quality. Expect prompt processing around 1.2-1.35x and generation unchanged.
 
@@ -155,7 +155,7 @@ failure mode is silent wrong answers rather than a crash.
 
 Decode is deliberately left on the CPU: `supports_op()` rejects any matmul with
 fewer than `XDNA1_MIN_BATCH` (default 64) columns. The NPU needs INT8 weights
-(2.6 GB for a 2.6B model against 1.59 GB of Q4_K_M) and reaches ~19 GB/s
+(2.6 GB for a 2.6B model against 1.59 GB of Q4_K_M) and reaches ~13.5 GB/s
 through the shim against ~65 GB/s of DDR5, so single-token decode cannot win
 here at any kernel quality. That one is hardware, not engineering.
 
@@ -179,8 +179,14 @@ within 6% over a 22x range of shapes:
 | term | value |
 | :-- | --: |
 | fixed dispatch overhead | 85.3 us |
-| shim DMA bandwidth | 19.1 GB/s |
+| shim DMA bandwidth (fit) | 19.1 GB/s |
 | compute, one core tile | 242 GMAC/s |
+
+The bandwidth term is a fit, not a measurement: it lumps reads and writes and
+predates correcting for the one-core kernel's replicated B. Decomposing the
+one-core/four-core pair properly gives **13.5 GB/s of shim read bandwidth**,
+against a ceiling of 13.6 GB/s from AM020 -- see `docs/optimisations-tried.md`.
+Use 13.5 when budgeting transfers.
 
 ### Where a prefill goes
 
@@ -214,7 +220,7 @@ Three things decide whether a shape is eligible at all:
    the only cost is the wasted work, which the planner prices in.
 3. **Batch.** Below `XDNA1_MIN_BATCH` (default 64) columns it stays on the CPU.
    Decode is *deliberately* excluded: the NPU needs INT8 weights and reaches
-   ~19 GB/s through the shim against ~65 GB/s of DDR5, so single-token decode
+   ~13.5 GB/s through the shim against ~65 GB/s of DDR5, so single-token decode
    cannot win regardless of kernel quality.
 
 Measured as a share of the multiply-accumulates one prefill performs -- which
