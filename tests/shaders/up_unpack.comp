@@ -1,0 +1,24 @@
+#version 450
+// Upscaler output on the GPU: reads one context's exported NPU output buffer
+// and writes the valid centre of each window into the channel-planar
+// 16 x H x W map. Windows' valid ranges are disjoint, so there are no races.
+layout(local_size_x = 32, local_size_y = 16, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer NpuOut { uint w[]; } src;
+layout(std430, binding = 1) readonly buffer Plan { uint w[]; } plan;
+layout(std430, binding = 2) buffer Map { uint v[]; } map;
+layout(push_constant) uniform P { uint W; uint H; uint per_ctx; uint ctx; uint n_windows; } pc;
+
+void main() {
+    uint xw = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y, k = gl_GlobalInvocationID.z;
+    if (xw >= 32u || y >= pc.H || k >= pc.per_ctx) return;
+    uint i = pc.ctx * pc.per_ctx + k;
+    if (i >= pc.n_windows) return;
+    uint start = plan.w[i * 3u], lo = plan.w[i * 3u + 1u], hi = plan.w[i * 3u + 2u];
+    uint x = start + xw;
+    if (x < lo || x >= hi) return;
+    uint row = (k * pc.H + y) * 512u;  // 32 px x 16 channels per row
+    for (uint ch = 0u; ch < 16u; ++ch) {
+        uint b = row + (ch / 8u) * 256u + xw * 8u + ch % 8u;  // [block][x][8] layout
+        map.v[(ch * pc.H + y) * pc.W + x] = (src.w[b >> 2] >> ((b & 3u) * 8u)) & 0xffu;
+    }
+}

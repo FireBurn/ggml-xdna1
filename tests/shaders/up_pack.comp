@@ -1,0 +1,21 @@
+#version 450
+// Upscaler input on the GPU: cuts the LR frame into the NPU's 32-px windows and
+// writes them straight into one context's exported input buffer, in the
+// conv2dk3 row layout -- per pixel the bytes R, G, B, 0, 0, 0, 0, constant.
+layout(local_size_x = 32, local_size_y = 16, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer LR { uint px[]; } lr;   // r | g << 8 | b << 16; frames back to back
+layout(std430, binding = 1) readonly buffer Plan { uint w[]; } plan; // start, lo, hi per window
+layout(std430, binding = 2) buffer NpuIn { uint w[]; } dst;          // the NPU's bytes, as little-endian words
+layout(push_constant) uniform P { uint W; uint H; uint per_ctx; uint ctx; uint n_windows; uint q_const; uint frame; } pc;
+
+void main() {
+    uint xw = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y, k = gl_GlobalInvocationID.z;
+    if (xw >= 32u || y >= pc.H || k >= pc.per_ctx) return;
+    // unused slots repeat the last window, as the CPU harness does
+    uint i = min(pc.ctx * pc.per_ctx + k, pc.n_windows - 1u);
+    uint x = plan.w[i * 3u] + xw;
+    uint rgb = lr.px[pc.frame * pc.W * pc.H + y * pc.W + x];
+    uint word = ((k * pc.H + y) * 32u + xw) * 2u;
+    dst.w[word] = rgb & 0x00ffffffu;
+    dst.w[word + 1u] = pc.q_const << 24;
+}

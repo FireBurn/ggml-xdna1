@@ -1,0 +1,30 @@
+#version 450
+// Upscaler reconstruction on the GPU: pixel-shuffles the network's 12 residual
+// channels to 2x and adds them to a bilinear upsample of the LR frame.
+// Must match reconstruct() in tests/test-vk-upscaler.cpp.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer LR { uint px[]; } lr;
+layout(std430, binding = 1) readonly buffer Map { uint v[]; } map;
+layout(std430, binding = 2) buffer HR { float v[]; } hr;  // RGB interleaved, 2H x 2W
+layout(push_constant) uniform P { uint W; uint H; uint frame; float s_out; } pc;
+
+float lrc(int x, int y, uint c) {
+    x = clamp(x, 0, int(pc.W) - 1);
+    y = clamp(y, 0, int(pc.H) - 1);
+    return float((lr.px[pc.frame * pc.W * pc.H + uint(y) * pc.W + uint(x)] >> (8u * c)) & 0xffu) / 255.0;
+}
+
+void main() {
+    uint X = gl_GlobalInvocationID.x, Y = gl_GlobalInvocationID.y;
+    if (X >= 2u * pc.W || Y >= 2u * pc.H) return;
+    float u = (float(X) + 0.5) * 0.5 - 0.5, v = (float(Y) + 0.5) * 0.5 - 0.5;
+    int x0 = int(floor(u)), y0 = int(floor(v));
+    float fx = u - float(x0), fy = v - float(y0);
+    uint x = X / 2u, y = Y / 2u, a = Y % 2u, b = X % 2u;
+    for (uint c = 0u; c < 3u; ++c) {
+        float top = mix(lrc(x0, y0, c), lrc(x0 + 1, y0, c), fx);
+        float bot = mix(lrc(x0, y0 + 1, c), lrc(x0 + 1, y0 + 1, c), fx);
+        float res = (float(map.v[((c * 4u + a * 2u + b) * pc.H + y) * pc.W + x]) - 128.0) * pc.s_out;
+        hr.v[(Y * 2u * pc.W + X) * 3u + c] = mix(top, bot, fy) + res;
+    }
+}

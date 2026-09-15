@@ -61,7 +61,7 @@ if(Vulkan_FOUND AND GLSLC)
     set(XDNA1_SHADER_OUT ${CMAKE_BINARY_DIR}/shaders)
     file(MAKE_DIRECTORY ${XDNA1_SHADER_OUT})
     set(XDNA1_SHADERS "")
-    foreach(sh gen_a copy_c)
+    foreach(sh gen_a copy_c up_pack up_unpack up_shuffle)
         add_custom_command(
             OUTPUT ${XDNA1_SHADER_OUT}/${sh}.spv.inc
             COMMAND ${GLSLC} -fshader-stage=compute --target-env=vulkan1.1 -mfmt=num
@@ -72,6 +72,9 @@ if(Vulkan_FOUND AND GLSLC)
     add_executable(test-vk-npu tests/test-vk-npu.cpp ${XDNA1_SHADERS})
     target_include_directories(test-vk-npu PRIVATE ${XDNA1_SHADER_OUT})
     target_link_libraries(test-vk-npu PRIVATE xdna1-core Vulkan::Vulkan)
+    add_executable(test-vk-upscaler tests/test-vk-upscaler.cpp ${XDNA1_SHADERS})
+    target_include_directories(test-vk-upscaler PRIVATE ${XDNA1_SHADER_OUT})
+    target_link_libraries(test-vk-upscaler PRIVATE xdna1-core Vulkan::Vulkan)
 endif()
 
 # --- ggml backend plugin, built only when ggml headers are located ------------
