@@ -48,6 +48,12 @@ if(DRM_AMDGPU_FOUND)
     target_link_libraries(test-dmabuf PRIVATE xdna1-core PkgConfig::DRM_AMDGPU)
 endif()
 
+# Upscaler prototype: runs kernel/gen_upscaler.py's design, checked bit-exactly.
+add_executable(test-upscaler tests/test-upscaler.cpp)
+target_link_libraries(test-upscaler PRIVATE xdna1-core)
+add_executable(test-upscaler-frame tests/test-upscaler-frame.cpp)
+target_link_libraries(test-upscaler-frame PRIVATE xdna1-core)
+
 # GPU in the loop: Vulkan on the iGPU produces and consumes the NPU's operands.
 find_package(Vulkan)
 find_program(GLSLC glslc)
