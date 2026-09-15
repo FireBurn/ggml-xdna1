@@ -53,6 +53,8 @@ add_executable(test-upscaler tests/test-upscaler.cpp)
 target_link_libraries(test-upscaler PRIVATE xdna1-core)
 add_executable(test-upscaler-frame tests/test-upscaler-frame.cpp)
 target_link_libraries(test-upscaler-frame PRIVATE xdna1-core)
+add_executable(fsr4-npu tools/fsr4/fsr4-npu.cpp)
+target_link_libraries(fsr4-npu PRIVATE xdna1-core)
 
 # GPU in the loop: Vulkan on the iGPU produces and consumes the NPU's operands.
 find_package(Vulkan)
