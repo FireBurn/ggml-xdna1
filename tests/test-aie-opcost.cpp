@@ -51,13 +51,14 @@ int main(int argc, char** argv) {
         return b;
     };
     const char* names[] = { "dispatch", "feedback baseline", "requant acc64 (today)", "requant int32 x int16 -> acc48",
-                            "requant int16 x int16 -> acc32", "shift int32 -> int8 only", "unaligned load32 + store32" };
-    const int products[] = { 0, 0, 0, 0, 0, 0, 0 };
+                            "requant int16 x int16 -> acc32", "shift int32 -> int8 only", "unaligned load32 + store32",
+                            "fsr4_3x3 pixel block (4 px, 16 -> 16)" };
+    const int products[] = { 0, 0, 0, 0, 0, 0, 0, 36 * 256 };
     run(0, 0);
     const double base = best(0, 0);
     printf("empty dispatch: %.1f us\n", base / 1e3);
     const int N = 200000;
-    for (int v = 1; v <= 6; ++v) {
+    for (int v = 1; v <= 7; ++v) {
         const double t1 = best(v, N) - base, t2 = best(v, 2 * N) - base;
         printf("%-42s %7.2f ns per op (2N/N time %.2f)", names[v], t2 / (2 * N), t2 / t1);
         if (products[v]) printf("  -> %5.1f GMAC/s", products[v] / (t2 / (2 * N)));

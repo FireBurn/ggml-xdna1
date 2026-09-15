@@ -115,6 +115,40 @@ void fsr4_opcost(int32 *in, int32 *out) {
         aie::store_v(g_sink, o);
         break;
     }
+    case 7: {  // one fsr4_3x3 pixel block exactly: 18 unaligned row loads, 2 x 18 macs,
+               // 2 requants from aligned constants, 2 unaligned stores; n blocks along rows
+        const int width = 242;
+        const int8 *base[18];
+        int8 *pout[2];
+        alignas(32) static int32 rep[3 * 2 * 32];
+        for (int e = 0; e < 96; ++e) rep[e] = g_i32[e];
+        int done = 0;
+        while (done < n) {
+            for (int k = 0; k < 18; ++k) base[k] = g_data + 8 + (size_t)(k % 2) * width * 8 + (size_t)(k / 2 % 3) * 8;
+            pout[0] = g_sink + 8;
+            pout[1] = g_sink + 8 + width * 8;
+            const int8 *const wg = g_data + 4096;
+            V8 A[18];
+            for (int z = 0; z < 60 && done < n; ++z, ++done) {
+                for (int k = 0; k < 18; ++k) {
+                    A[k] = aie::load_unaligned_v<32>(base[k]);
+                    base[k] += 32;
+                }
+                for (int j = 0; j < 2; ++j) {
+                    MMUL m(aie::zeros<int32, 32>());
+                    const int8 *pb = wg + (size_t)j * 64;
+                    for (int k = 0; k < 18; ++k, pb += 128) m.mac(A[k], aie::load_v<64>(pb));
+                    auto a = aie::mul(m.template to_vector<int32>(), aie::load_v<32>(rep + j * 32));
+                    decltype(a) b;
+                    b.from_vector(aie::load_v<32>(rep + (4 + j) * 32), 7);
+                    aie::store_unaligned_v(pout[j], aie::add(a, b).template to_vector<int8>(40));
+                    pout[j] += 32;
+                }
+            }
+        }
+        check = g_sink[9];
+        break;
+    }
     case 6: {  // unaligned load32 + unaligned store32, address depends on the data
         int off = 0;
         for (int it = 0; it < n; ++it) {
