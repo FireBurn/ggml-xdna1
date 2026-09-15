@@ -498,6 +498,11 @@ for p in $(seq 1 12); do ./kernel/build_fsr4.sh EXP4K/pass$p D4K/pass$p --window
       requantisation -- roughly twice that ceiling -- and 60 fps four times.
       Measured kernels in the pipeline run at half their isolated speed on top.
 
+- [x] **Nothing to skip exactly.** No 8x8 weight block in any layer is all
+      zero (1-4% of individual weights are), and all-zero 4-pixel activation
+      blocks are under 3% everywhere but one pass's ReLU output (10%). IRON's
+      NPU1 has 4 columns, so 16 compute tiles is the hardware, not a setting.
+
 So FSR4 at 4K does not run in real time on Hawk Point's NPU, and no amount
 of dataflow work changes that: the stage bound is core arithmetic. What
 could: a compiler that makes much better AIE2 code than Peano (AMD's
