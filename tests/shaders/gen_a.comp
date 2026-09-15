@@ -1,0 +1,26 @@
+#version 450
+// Produces the GEMM A stream on the GPU: one int8 in [-8, 8] per byte, from a
+// hash of its stream position. Must match a_byte() in tests/test-vk-npu.cpp.
+// spin re-hashes each value to make the job arbitrarily slow on purpose.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer A { uint w[]; };
+layout(push_constant) uniform P { uint seed; uint spin; uint n_words; } pc;
+
+uint hash32(uint x) {
+    x ^= x >> 16; x *= 0x7feb352dU;
+    x ^= x >> 15; x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_words) return;
+    uint word = 0U;
+    for (uint k = 0U; k < 4U; ++k) {
+        uint h = hash32((i * 4U + k) ^ pc.seed);
+        for (uint s = 0U; s < pc.spin; ++s) h = hash32(h);
+        word |= (((h % 17U) - 8U) & 0xffU) << (8U * k);
+    }
+    w[i] = word;
+}

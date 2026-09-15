@@ -48,6 +48,26 @@ if(DRM_AMDGPU_FOUND)
     target_link_libraries(test-dmabuf PRIVATE xdna1-core PkgConfig::DRM_AMDGPU)
 endif()
 
+# GPU in the loop: Vulkan on the iGPU produces and consumes the NPU's operands.
+find_package(Vulkan)
+find_program(GLSLC glslc)
+if(Vulkan_FOUND AND GLSLC)
+    set(XDNA1_SHADER_OUT ${CMAKE_BINARY_DIR}/shaders)
+    file(MAKE_DIRECTORY ${XDNA1_SHADER_OUT})
+    set(XDNA1_SHADERS "")
+    foreach(sh gen_a copy_c)
+        add_custom_command(
+            OUTPUT ${XDNA1_SHADER_OUT}/${sh}.spv.inc
+            COMMAND ${GLSLC} -fshader-stage=compute --target-env=vulkan1.1 -mfmt=num
+                    -o ${XDNA1_SHADER_OUT}/${sh}.spv.inc ${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${sh}.comp
+            DEPENDS tests/shaders/${sh}.comp)
+        list(APPEND XDNA1_SHADERS ${XDNA1_SHADER_OUT}/${sh}.spv.inc)
+    endforeach()
+    add_executable(test-vk-npu tests/test-vk-npu.cpp ${XDNA1_SHADERS})
+    target_include_directories(test-vk-npu PRIVATE ${XDNA1_SHADER_OUT})
+    target_link_libraries(test-vk-npu PRIVATE xdna1-core Vulkan::Vulkan)
+endif()
+
 # --- ggml backend plugin, built only when ggml headers are located ------------
 # Point GGML_SOURCE_DIR at a llama.cpp/ggml checkout, e.g.
 #   cmake -B build -DGGML_SOURCE_DIR=/path/to/llama.cpp/ggml
