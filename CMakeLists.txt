@@ -38,6 +38,16 @@ set_target_properties(xdna1-core PROPERTIES
 add_executable(test-gemm tests/test-gemm.cpp)
 target_link_libraries(test-gemm PRIVATE xdna1-core)
 
+# Zero-copy probe against the iGPU; needs libdrm_amdgpu.
+find_package(PkgConfig)
+if(PkgConfig_FOUND)
+    pkg_check_modules(DRM_AMDGPU IMPORTED_TARGET libdrm_amdgpu libdrm)
+endif()
+if(DRM_AMDGPU_FOUND)
+    add_executable(test-dmabuf tests/test-dmabuf.cpp)
+    target_link_libraries(test-dmabuf PRIVATE xdna1-core PkgConfig::DRM_AMDGPU)
+endif()
+
 # --- ggml backend plugin, built only when ggml headers are located ------------
 # Point GGML_SOURCE_DIR at a llama.cpp/ggml checkout, e.g.
 #   cmake -B build -DGGML_SOURCE_DIR=/path/to/llama.cpp/ggml
