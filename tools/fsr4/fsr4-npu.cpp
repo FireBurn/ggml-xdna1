@@ -42,7 +42,8 @@ int main(int argc, char** argv) {
 
     Fsr4Npu npu;
     if (!npu.init(root, first, last)) return 2;
-    printf("%d passes on %d contexts\n", last - first + 1, npu.contexts());
+    printf("%d passes on %d contexts, %d strips each\n", last - first + 1, npu.contexts(),
+           npu.pass(first)->strips * npu.pass(first)->windows);
 
     const auto input = slurp(exp + "/scratch_input.bin");
     int bad = 0;

@@ -44,6 +44,7 @@
 using clk = std::chrono::steady_clock;
 
 static constexpr uint32_t SCRATCH_BYTES_1080 = 20880256u;  // ffxFsr4GetDot4ScratchSize(1920, 1080)
+// Every tensor scales with the output area, so 4K's layout is 1080p's at 4x.
 
 static void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) { fprintf(stderr, "%s failed: VkResult %d\n", what, (int)r); exit(1); }
@@ -75,6 +76,11 @@ int main(int argc, char** argv) {
     const unsigned seed = argc > 4 ? (unsigned)strtoul(argv[4], nullptr, 0) : 1;
     const uint32_t bus = argc > 5 ? (uint32_t)strtoul(argv[5], nullptr, 0) : 0xc8;
     const std::string model = "fsr4_model_v07_i8_" + preset;
+    // FSR4_RES=2160 selects the 4K output layout (default 1080)
+    const int res = getenv("FSR4_RES") ? atoi(getenv("FSR4_RES")) : 1080;
+    if (res != 1080 && res != 2160) { fprintf(stderr, "FSR4_RES must be 1080 or 2160\n"); return 2; }
+    const uint32_t scale = res / 1080;  // 1 or 2
+    const size_t scratch_bytes = (size_t)SCRATCH_BYTES_1080 * scale * scale;
     const std::string npu_designs = argc > 6 ? argv[6] : "";
     const int first_npu = npu_designs.empty() ? 13 : (argc > 7 ? atoi(argv[7]) : 1);
 #ifdef FSR4_WITH_XDNA1
@@ -163,7 +169,7 @@ int main(int argc, char** argv) {
     };
 
     const auto init = slurp(sdir + "/" + model + "_initializers.bin");
-    Buf scratch = make_buf(SCRATCH_BYTES_1080);
+    Buf scratch = make_buf(scratch_bytes);
     Buf initb = make_buf((init.size() + 3) & ~size_t(3));
     std::memcpy(initb.map, init.data(), init.size());
     std::memset(scratch.map, 0, scratch.size);
@@ -173,12 +179,13 @@ int main(int argc, char** argv) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> noise(0.0f, 18.0f);
     int8_t* in = (int8_t*)scratch.map;
-    for (int y = 0; y < 540; ++y)
-        for (int x = 0; x < 960; ++x)
+    const int in_w = 960 * (int)scale, in_h = 540 * (int)scale;
+    for (int y = 0; y < in_h; ++y)
+        for (int x = 0; x < in_w; ++x)
             for (int c = 0; c < 16; ++c) {
                 float v = 60.0f * std::sin(0.013f * x * (1 + c % 3) + 0.021f * y * (1 + c % 5) + c) + noise(rng);
                 if (((x * 7 + y * 13 + c) % 997) == 0) v = (c & 1) ? 400.0f : -400.0f;
-                in[((size_t)y * 960 + x) * 16 + c] = (int8_t)std::max(-128.0f, std::min(127.0f, std::round(v)));
+                in[((size_t)y * in_w + x) * 16 + c] = (int8_t)std::max(-128.0f, std::min(127.0f, std::round(v)));
             }
     std::ofstream(odir + "/scratch_input.bin", std::ios::binary).write((const char*)scratch.map, scratch.size);
 
@@ -233,7 +240,8 @@ int main(int argc, char** argv) {
     // Dispatch sizes from the v07 DOT4 schedule at 1920x1080 output
     // (extern/ffx-vulkan/src/ffx_vk_fsr4_v07_schedule.c in Q2RTX).
     auto div_up = [](uint32_t a, uint32_t b) { return (a + b - 1) / b; };
-    const uint32_t e0w = 960, e0h = 540, e1w = 480, e1h = 270, e2w = 240, e2h = 135;
+    const uint32_t e0w = 960 * scale, e0h = 540 * scale, e1w = 480 * scale, e1h = 270 * scale,
+                   e2w = 240 * scale, e2h = 135 * scale;
     const uint32_t groups[13][2] = {
         { 0, 0 },
         { div_up(e0w, 64), e0h }, { div_up(e0w, 64), e0h },
@@ -261,7 +269,7 @@ int main(int argc, char** argv) {
 #endif
             continue;
         }
-        const std::string name = model + "_1080_pass" + std::to_string(p);
+        const std::string name = model + "_" + std::to_string(res) + "_pass" + std::to_string(p);
         const auto spv = slurp(sdir + "/" + name + ".spv");
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smi.codeSize = spv.size();

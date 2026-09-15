@@ -32,9 +32,11 @@ struct Fsr4Tensor {
 struct Fsr4Pass {
     int number = 0;
     std::string op;            // convnext, fnb, fnbct or k2s2
-    int strips = 0, strip_width = 0, halo = 0, out_width = 0, out_rows = 0;
-    size_t in_bytes = 0, skip_bytes = 0, out_bytes = 0;
-    double macs = 0;           // per strip
+    int strips = 0;            // columns, one hardware context each
+    int windows = 1;           // strips each column runs back to back per dispatch
+    int strip_width = 0, halo = 0, out_width = 0, out_rows = 0;
+    size_t in_bytes = 0, skip_bytes = 0, out_bytes = 0;  // per dispatch
+    double macs = 0;           // per dispatch
     Fsr4Tensor in, out, skip;  // skip.w == 0 when the pass has none
     std::vector<uint8_t> pdi, insts;
 
@@ -63,8 +65,8 @@ private:
         Xdna1Driver drv;
         std::unique_ptr<BufferObject> in, skip, out;
     };
-    void pack(const Fsr4Pass& p, int strip, const uint8_t* scratch, Context& x) const;
-    void unpack(const Fsr4Pass& p, int strip, uint8_t* scratch, Context& x) const;
+    void pack(const Fsr4Pass& p, int column, const uint8_t* scratch, Context& x) const;
+    void unpack(const Fsr4Pass& p, int column, uint8_t* scratch, Context& x) const;
 
     std::vector<Fsr4Pass> m_passes;
     std::vector<std::unique_ptr<Context>> m_ctx;

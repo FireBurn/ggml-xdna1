@@ -72,11 +72,13 @@ bool Fsr4Pass::load(const std::string& dir, int number, Fsr4Pass& p, std::string
                            "out_offset", "skip_w", "skip_h", "skip_c" };
     for (int i = 0; i < 20; ++i)
         if (!json_long(t, keys[i], v[i])) return fail(dir + "/design.json lacks " + keys[i]);
-    long skip_offset = 0;
+    long skip_offset = 0, windows = 1;
+    json_long(t, "windows", windows);  // designs from before windows carry one
     if (!json_long(t, "skip_offset", skip_offset) || !json_string(t, "op", p.op))
         return fail(dir + "/design.json lacks skip_offset or op");
     p.number = number;
     p.strips = (int)v[0];
+    p.windows = (int)windows;
     p.strip_width = (int)v[1];
     p.halo = (int)v[2];
     p.out_width = (int)v[3];
@@ -88,7 +90,7 @@ bool Fsr4Pass::load(const std::string& dir, int number, Fsr4Pass& p, std::string
     p.in = { (int)v[9], (int)v[10], (int)v[11], (size_t)v[12] };
     p.out = { (int)v[13], (int)v[14], (int)v[15], (size_t)v[16] };
     p.skip = { (int)v[17], (int)v[18], (int)v[19], (size_t)skip_offset };
-    if (p.strips <= 0 || p.in.w != p.strips * p.strip_width || p.in.c % 8 || p.out.c % 8)
+    if (p.strips <= 0 || p.windows <= 0 || p.in.w != p.strips * p.windows * p.strip_width || p.in.c % 8 || p.out.c % 8)
         return fail(dir + "/design.json geometry is inconsistent");
     return true;
 }
@@ -155,33 +157,38 @@ static void strip_rows(const uint8_t* scratch, const Fsr4Tensor& t, int x0, int 
     }
 }
 
-void Fsr4Npu::pack(const Fsr4Pass& p, int s, const uint8_t* scratch, Context& x) const {
+void Fsr4Npu::pack(const Fsr4Pass& p, int column, const uint8_t* scratch, Context& x) const {
     // every pass but k2s2 starts with a 3x3 and takes one halo pixel per side
     const int sw = p.strip_width, in_halo = p.op == "k2s2" ? 0 : 1;
-    strip_rows(scratch, p.in, s * sw - in_halo, sw + 2 * in_halo, (uint8_t*)x.in->host_ptr);
-    x.in->sync_to_device(p.in_bytes);
-    if (p.skip_bytes) {
-        strip_rows(scratch, p.skip, s * p.out_width, p.out_width, (uint8_t*)x.skip->host_ptr);
-        x.skip->sync_to_device(p.skip_bytes);
+    const size_t in_per = p.in_bytes / p.windows, skip_per = p.skip_bytes / p.windows;
+    for (int k = 0; k < p.windows; ++k) {
+        const int s = column * p.windows + k;
+        strip_rows(scratch, p.in, s * sw - in_halo, sw + 2 * in_halo, (uint8_t*)x.in->host_ptr + k * in_per);
+        if (p.skip_bytes)
+            strip_rows(scratch, p.skip, s * p.out_width, p.out_width, (uint8_t*)x.skip->host_ptr + k * skip_per);
     }
+    x.in->sync_to_device(p.in_bytes);
+    if (p.skip_bytes) x.skip->sync_to_device(p.skip_bytes);
 }
 
-void Fsr4Npu::unpack(const Fsr4Pass& p, int s, uint8_t* scratch, Context& x) const {
+void Fsr4Npu::unpack(const Fsr4Pass& p, int column, uint8_t* scratch, Context& x) const {
     x.out->sync_from_device(p.out_bytes);
-    const uint8_t* src = (const uint8_t*)x.out->host_ptr;
     const Fsr4Tensor& t = p.out;
     const int C = t.c, B = C / 8, w = p.out_width;
-    // the output strip covers frame columns [x0 + lo, x0 + lo + keep)
+    // an output strip covers frame columns [x0, x0 + keep) from its pixel `lo`
     const int keep = p.halo ? p.strip_width : w;
     const int lo = p.halo;
-    const int x0 = s * keep;
-    const size_t row = (size_t)C * w;
-    for (int y = 0; y < t.h; ++y) {
-        const uint8_t* r = src + (size_t)y * row;
-        uint8_t* dst = scratch + t.offset + (size_t)y * t.w * C;
-        for (int b = 0; b < B; ++b)
-            for (int i = 0; i < keep; ++i)
-                std::memcpy(dst + (size_t)(x0 + i) * C + b * 8, r + ((size_t)b * w + lo + i) * 8, 8);
+    const size_t row = (size_t)C * w, out_per = p.out_bytes / p.windows;
+    for (int k = 0; k < p.windows; ++k) {
+        const uint8_t* src = (const uint8_t*)x.out->host_ptr + k * out_per;
+        const int x0 = (column * p.windows + k) * keep;
+        for (int y = 0; y < t.h; ++y) {
+            const uint8_t* r = src + (size_t)y * row;
+            uint8_t* dst = scratch + t.offset + (size_t)y * t.w * C;
+            for (int b = 0; b < B; ++b)
+                for (int i = 0; i < keep; ++i)
+                    std::memcpy(dst + (size_t)(x0 + i) * C + b * 8, r + ((size_t)b * w + lo + i) * 8, 8);
+        }
     }
 }
 
