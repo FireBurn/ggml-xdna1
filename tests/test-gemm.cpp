@@ -7,6 +7,7 @@
 // predecessor kernels declared K=576 but had no K-accumulation loop in the
 // core, so they silently reduced over only the first 64 elements.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -120,6 +121,45 @@ int main(int argc, char** argv) {
     // kernel transfers no more than that, so the dispatch is safe; only the
     // contents are meaningless.
     if (bad && !getenv("XDNA1_TIME_ANYWAY")) return 1;
+
+    // XDNA1_CHECK_TAIL: C read the way the backend reads it -- fence, SYNC_BO,
+    // read -- must not miss words still in flight. C is sentinel-filled before
+    // each dispatch and inspected at the read point, then again once complete.
+    if (getenv("XDNA1_CHECK_TAIL")) {
+        constexpr uint32_t sentinel = 0x7f7f7f7fu;
+        const size_t words = s.c_elems();
+        auto missing = [&] {
+            size_t n = 0;
+            for (size_t w = 0; w < words; ++w) n += ((const uint32_t*)bo_c->host_ptr)[w] == sentinel;
+            return n;
+        };
+        long late = 0, bad_after = 0;
+        size_t worst = 0;
+        double worst_us = 0;
+        for (int i = 0; i < iters; ++i) {
+            std::fill_n((uint32_t*)bo_c->host_ptr, words, sentinel);
+            bo_c->sync_to_device();
+            if (!drv.submit_gemm_async(0, *bo_a, *bo_b, *bo_c, &seq) || !drv.wait_gemm_seq(seq, 60000)) return 1;
+            bo_c->sync_from_device();
+            const auto t_read = std::chrono::steady_clock::now();
+            size_t n = missing();
+            if (n) {
+                ++late;
+                worst = std::max(worst, n);
+                double us = 0;
+                while (n && us < 500e3) {
+                    n = missing();
+                    us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_read).count();
+                }
+                worst_us = std::max(worst_us, us);
+            }
+            unpack_c((const int32_t*)bo_c->host_ptr, got.data(), s, cores);
+            for (size_t k = 0; k < ref.size(); ++k) bad_after += ref[k] != got[k];
+        }
+        printf("      tail check: %ld/%d dispatches had C words missing at the read point "
+               "(worst %zu words, complete within %.0f us); %ld mismatches once complete\n",
+               late, iters, worst, worst_us, bad_after);
+    }
 
     auto t0 = std::chrono::high_resolution_clock::now();
     for (int i = 0; i < iters; ++i) {
