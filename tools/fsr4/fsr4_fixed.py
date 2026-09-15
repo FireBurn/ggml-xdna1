@@ -198,7 +198,7 @@ def layer_blob(q, W, taps, groups=1, has_x=False):
     assert q.M.size == n and q.S >= 1, (q.M.size, n, q.S)
     hdr = np.array([q.S, q.BS, q.lo, q.hi, taps, groups, cin, nout, int(has_x), 0, 0, 0], np.int64)
     ints = np.concatenate([hdr, q.M, q.Mx, q.Bq]).astype(np.int32)
-    raw = ints.tobytes() + w.tobytes()
+    raw = ints.tobytes() + bytes(32) + w.tobytes()   # slack the kernel aligns the weights into
     raw += bytes(-len(raw) % 4)
     return np.frombuffer(raw, np.int32), dict(cin=cin, nout=nout, taps=taps, groups=groups)
 

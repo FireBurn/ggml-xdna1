@@ -20,7 +20,7 @@ class Layer:
         self.S, self.BS, self.lo, self.hi, self.taps, self.groups, self.cin, self.nout, self.has_x = raw[:9].tolist()
         n = self.groups * self.nout
         self.M, self.Mx, self.Bq = (raw[12 + i * n:12 + (i + 1) * n].astype(np.int64) for i in range(3))
-        w = raw[12 + 3 * n:].tobytes()
+        w = raw[12 + 3 * n:].tobytes()[32:]  # after the slack
         cb, nb = self.cin // 8, self.nout // 8
         size = self.groups * self.taps * cb * nb * 64
         # [g][t][cin/8][nout/8][8 in][8 out] -> [g][t][cin][nout]

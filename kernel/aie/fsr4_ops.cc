@@ -16,7 +16,11 @@
 // Layer blob (int32 aligned):
 //   hdr[12] = { S, BS, lo, hi, taps, groups, cin, nout, has_x, 0, 0, 0 }
 //   M[n], Mx[n], Bq[n]      n = groups * nout
+//   32 bytes of slack
 //   weights, int8: [groups][taps][cin/8][nout/8][8 in][8 out]
+// On first use the weights are moved back into the slack so that they start
+// on a 32-byte boundary and every weight block loads aligned; hdr[9] records
+// where they went.
 // and every output value is
 //   sat_lo_hi((acc * M + x * Mx + (Bq << BS) + 2^(S-1)) >> S)
 // with acc the int8 x int8 sum and x the residual input (when has_x).
@@ -47,22 +51,25 @@ using V32 = aie::vector<int32, 32>;
 
 int8 g_zero_row[MAX_ROW];
 
-// Gather buffer for fsr4_k2s2. Vectors stay on the stack: kernel/gen_fsr4.py
-// gives each worker 8 KB (a static aie::vector would need a constructor).
-int8 g_tmp[4 * 4 * 32];
 
 struct Layer {
     int S, BS, lo, hi, taps, groups, cin, nout, has_x;
     const int32 *M, *Mx, *Bq;
     const int8 *W;
 
-    explicit Layer(const int32 *p)
+    explicit Layer(int32 *p)
         : S(p[0]), BS(p[1]), lo(p[2]), hi(p[3]), taps(p[4]), groups(p[5]), cin(p[6]), nout(p[7]), has_x(p[8]) {
         const int n = groups * nout;
         M = p + 12;
         Mx = M + n;
         Bq = Mx + n;
-        W = (const int8 *)(Bq + n);
+        int8 *slack = (int8 *)(p + 12 + 3 * n);
+        if (p[9] == 0) {  // first use: align the weights
+            const int to = (int)((32 - ((uintptr_t)slack & 31)) & 31);
+            std::memmove(slack + to, slack + 32, (size_t)groups * taps * (cin / 8) * (nout / 8) * 64);
+            p[9] = to + 1;
+        }
+        W = slack + (p[9] - 1);
     }
     // the 8x8 weight block for group g, kernel block k (tap * cin/8 + input block), output block j
     const int8 *wblock(int g, int k, int j) const {
@@ -74,6 +81,15 @@ struct Layer {
 inline V32 rep4(const int32 *p) {
     const auto v = aie::load_unaligned_v<8>(p);
     return aie::concat(v, v, v, v);
+}
+
+// memcpy on the core is a byte loop (~7 ns a byte); rows are copied 64 bytes
+// at a time instead.
+void copy_bytes(int8 *dst, const int8 *src, size_t n) {
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64)
+        aie::store_unaligned_v(dst + i, aie::load_unaligned_v<64>(src + i));
+    for (; i < n; ++i) dst[i] = src[i];
 }
 
 void set_modes() {
@@ -99,7 +115,7 @@ inline V8 requant(const V32 &acc, const Layer &L, int j, const int8 *x) {
 inline V32 mac_blocks(const V8 *A, int nk, const Layer &L, int g, int j) {
     MMUL m(aie::zeros<int32, 32>());
     for (int k = 0; k < nk; ++k)
-        m.mac(A[k], aie::load_unaligned_v<64>(L.wblock(g, k, j)));
+        m.mac(A[k], aie::load_v<64>(L.wblock(g, k, j)));
     return m.template to_vector<int32>();
 }
 
@@ -114,6 +130,21 @@ void zero_halo(int8 *out, int blocks, int width) {
 
 extern "C" {
 
+// 3x3 output blocks [j_from, j_to) of group g, for pixels 1..width-2.
+static void conv3x3_blocks(const int8 *const rows[3], const Layer &L, int8 *out, int width, int g, int j_from, int j_to) {
+    const int cb = L.cin / 8, nb = L.nout / 8, npx = width - 2;
+    V8 A[9 * 2];
+    for (int z = 0; z < npx / 4; ++z) {
+        const int ps = 1 + 4 * z;
+        for (int t = 0; t < 9; ++t)
+            for (int b = 0; b < cb; ++b)
+                A[t * cb + b] = aie::load_unaligned_v<32>(rows[t / 3] + (((g * cb + b) * width) + ps + t % 3 - 1) * 8);
+        for (int j = j_from; j < j_to; ++j)
+            aie::store_unaligned_v(out + (((g * nb + j) * width) + ps) * 8,
+                                   requant(mac_blocks(A, 9 * cb, L, g, j), L, g * nb + j, nullptr));
+    }
+}
+
 // 3x3 convolution, zero padded, over the first groups * cin channels of the
 // rows. out = [conv result (groups * nout channels)][copy of mid (c_mid channels)].
 // edge: bit 0 = first row (top is not read), bit 1 = last row (bot is not read).
@@ -121,21 +152,11 @@ void fsr4_3x3(int8 *top, int8 *mid, int8 *bot, int32 *layer, int8 *out, int32 wi
     event0();
     set_modes();
     const Layer L(layer);
-    const int cb = L.cin / 8, nb = L.nout / 8, npx = width - 2;
-    const int8 *rows[3] = { (edge & 1) ? g_zero_row : top, mid, (edge & 2) ? g_zero_row : bot };
-    V8 A[9 * 2];
-    for (int g = 0; g < L.groups; ++g) {
-        for (int z = 0; z < npx / 4; ++z) {
-            const int ps = 1 + 4 * z;
-            for (int t = 0; t < 9; ++t)
-                for (int b = 0; b < cb; ++b)
-                    A[t * cb + b] = aie::load_unaligned_v<32>(rows[t / 3] + (((g * cb + b) * width) + ps + t % 3 - 1) * 8);
-            for (int j = 0; j < nb; ++j)
-                aie::store_unaligned_v(out + (((g * nb + j) * width) + ps) * 8, requant(mac_blocks(A, 9 * cb, L, g, j), L, g * nb + j, nullptr));
-        }
-    }
-    zero_halo(out, L.groups * nb, width);
-    std::memcpy(out + (size_t)L.groups * L.nout * width, mid, (size_t)c_mid * width);
+    const int8 *const rows[3] = { (edge & 1) ? g_zero_row : top, mid, (edge & 2) ? g_zero_row : bot };
+    for (int g = 0; g < L.groups; ++g)
+        conv3x3_blocks(rows, L, out, width, g, 0, L.nout / 8);
+    zero_halo(out, L.groups * (L.nout / 8), width);
+    copy_bytes(out + (size_t)L.groups * L.nout * width, mid, (size_t)c_mid * width);
 }
 
 // 1x1 expansion with ReLU. The input is [cr (n_cr channels)][x (c_x channels)]:
@@ -158,7 +179,7 @@ void fsr4_expand(int8 *in, int32 *layer, int8 *out, int32 width, int32 n_cr, int
             aie::store_unaligned_v(out + ((j * width) + ps) * 8, requant(mac_blocks(A, cb, L, 0, j), L, j, nullptr));
     }
     zero_halo(out, nb, width);
-    std::memcpy(out + (size_t)L.nout * width, x, (size_t)c_x * width);
+    copy_bytes(out + (size_t)L.nout * width, x, (size_t)c_x * width);
 }
 
 // 1x1 contraction plus residual. The input is [expanded (cin channels)][x (nout channels)].
@@ -188,15 +209,15 @@ void fsr4_k2s2(int8 *r0, int8 *r1, int32 *layer, int8 *out, int32 w_in) {
     const Layer L(layer);
     const int cb = L.cin / 8, nb = L.nout / 8, wo = w_in / 2;
     const int8 *rows[2] = { r0, r1 };
-    int8 *tmp = g_tmp;
     V8 A[4 * 4];
     for (int z = 0; z < wo / 4; ++z) {
-        for (int t = 0; t < 4; ++t)
+        for (int ky = 0; ky < 2; ++ky)
             for (int b = 0; b < cb; ++b) {
-                int8 *d = tmp + (t * cb + b) * 32;
-                for (int i = 0; i < 4; ++i)
-                    std::memcpy(d + i * 8, rows[t / 2] + ((b * w_in) + 2 * (4 * z + i) + t % 2) * 8, 8);
-                A[t * cb + b] = aie::load_unaligned_v<32>(d);
+                // input pixels 8z..8z+7 of block b; even ones are kx = 0, odd kx = 1
+                const auto v = aie::load_unaligned_v<64>(rows[ky] + ((b * w_in) + 8 * z) * 8);
+                const auto [even, odd] = aie::interleave_unzip(v.template extract<32>(0), v.template extract<32>(1), 8);
+                A[(ky * 2) * cb + b] = even;
+                A[(ky * 2 + 1) * cb + b] = odd;
             }
         for (int j = 0; j < nb; ++j) {
             aie::store_unaligned_v(out + ((j * wo) + 4 * z) * 8, requant(mac_blocks(A, 4 * cb, L, 0, j), L, j, nullptr));
@@ -223,7 +244,7 @@ void fsr4_ct_add(int8 *q, int32 *layer, int8 *skip0, int8 *skip1, int8 *out, int
                 for (int kx = 0; kx < 2; ++kx) {
                     MMUL m(aie::zeros<int32, 32>());
                     for (int b = 0; b < cb; ++b)
-                        m.mac(A[b], aie::load_unaligned_v<64>(L.wblock(0, (ky * 2 + kx) * cb + b, j)));
+                        m.mac(A[b], aie::load_v<64>(L.wblock(0, (ky * 2 + kx) * cb + b, j)));
                     y[kx] = m.template to_vector<int32>();
                 }
                 // 8 output pixels, in two halves of 4
