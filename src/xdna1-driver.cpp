@@ -163,6 +163,14 @@ static bool want_clflush() {
 }
 
 void BufferObject::sync_to_device(size_t sz) {
+    // SYNC_BO refuses an imported BO, but pages the CPU wrote still have to be
+    // flushed before the NPU reads them -- without it dispatches stall part-way
+    // through their output while still reporting success -- so flush through
+    // the mapping instead.
+    if (imported) {
+        if (host_ptr) clflush_range(host_ptr, sz ? sz : size);
+        return;
+    }
     if (want_clflush() && (type == BoType::Dev || type == BoType::DevHeap)) {
         clflush_range(host_ptr, sz ? sz : size);
     }
@@ -175,6 +183,7 @@ void BufferObject::sync_to_device(size_t sz) {
 }
 
 void BufferObject::sync_from_device(size_t sz) {
+    if (imported) return;
     if (want_clflush() && (type == BoType::Dev || type == BoType::DevHeap)) {
         clflush_range(host_ptr, sz ? sz : size);
     }
@@ -346,6 +355,49 @@ std::unique_ptr<BufferObject> Xdna1Driver::alloc_bo(size_t size, BoType type) {
         }
     }
 
+    return bo;
+}
+
+std::unique_ptr<BufferObject> Xdna1Driver::import_dmabuf(int dmabuf_fd, size_t size) {
+    if (!m_initialized || dmabuf_fd < 0) return nullptr;
+
+    // struct amdxdna_drm_va_tbl with no VA entries: the import form.
+    struct { int32_t dmabuf_fd; uint32_t num_entries; } va_tbl = { dmabuf_fd, 0 };
+
+    auto bo = std::make_unique<BufferObject>();
+    bo->fd = m_fd;
+    bo->size = size;
+    bo->type = BoType::Share;
+    bo->imported = true;
+
+    amdxdna_drm_create_bo cbo = {};
+    cbo.vaddr = reinterpret_cast<uintptr_t>(&va_tbl);
+    cbo.size = size;
+    cbo.type = static_cast<uint32_t>(BoType::Share);
+    if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_CREATE_BO, &cbo) != 0) {
+        std::cerr << "[ggml-xdna1] CREATE_BO (dmabuf import) failed: " << strerror(errno) << std::endl;
+        return nullptr;
+    }
+    bo->handle = cbo.handle;
+
+    amdxdna_drm_get_bo_info gbo = {};
+    gbo.handle = bo->handle;
+    if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &gbo) != 0) {
+        std::cerr << "[ggml-xdna1] GET_BO_INFO failed: " << strerror(errno) << std::endl;
+        bo->free();
+        return nullptr;
+    }
+
+    bo->host_ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, gbo.map_offset);
+    if (bo->host_ptr == MAP_FAILED) {
+        std::cerr << "[ggml-xdna1] mmap of imported BO failed: " << strerror(errno) << std::endl;
+        bo->host_ptr = nullptr;
+        bo->free();
+        return nullptr;
+    }
+
+    // The device address is only known once the BO is mapped in PASID mode.
+    if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &gbo) == 0) bo->xdna_addr = gbo.xdna_addr;
     return bo;
 }
 

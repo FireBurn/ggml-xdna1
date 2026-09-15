@@ -23,6 +23,10 @@ struct BufferObject {
     BoType   type = BoType::Dev;
     void*    host_ptr = nullptr;
     int      fd = -1;
+    // Imported from another device's dma-buf. The exporter owns the memory, so
+    // the driver refuses SYNC_BO on it (-EOPNOTSUPP since 0ba8e0f);
+    // sync_to_device() flushes through the mapping instead.
+    bool     imported = false;
 
     void sync_to_device(size_t sz = 0);
     void sync_from_device(size_t sz = 0);
@@ -53,6 +57,12 @@ public:
     size_t load_kernels(const std::vector<std::pair<const uint8_t*, size_t>>& pdis);
 
     std::unique_ptr<BufferObject> alloc_bo(size_t size, BoType type = BoType::Dev);
+
+    // Wraps another device's dma-buf as a SHARE BO and maps it through this fd.
+    // With PASID on, the device address of a SHARE BO is its user VA, so the
+    // returned host_ptr can be patched into instructions like any other BO.
+    // Does not take ownership of dmabuf_fd.
+    std::unique_ptr<BufferObject> import_dmabuf(int dmabuf_fd, size_t size);
 
     bool execute_gemm(
         const uint8_t* inst_template,
