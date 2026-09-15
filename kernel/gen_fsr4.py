@@ -37,7 +37,7 @@ from aie.utils import config
 from aie.utils.compile import compile_mlir_module
 
 MIDDLE, TOP, BOTTOM = 0, 1, 2
-STACK = 0x2000  # the kernels' 64-bit accumulators outgrow IRON's 1 KB default
+STACK = 0x1400  # the kernels' 64-bit accumulators outgrow IRON's 1 KB default
 
 
 def i8(n):
@@ -62,9 +62,13 @@ def build(passdir, outdir, strips=4, defines=(), windows=1):
     src = Path(__file__).resolve().parent / "aie" / "fsr4_ops.cc"
     inc = [config.cxx_header_path(), os.path.join(config.cxx_header_path(), "aie_kernels")]
 
+    # the kernels cache replicated requantisation constants for the widest layer
+    rep_blocks = max(l["groups"] * l["nout"] // 8 for l in geo["layers"])
+
     def fn(name, args):
         return ExternalFunction(name, object_file_name=f"{name}.o", source_file=str(src),
-                                arg_types=args, include_dirs=inc, compile_flags=[f"-D{d}" for d in defines])
+                                arg_types=args, include_dirs=inc,
+                                compile_flags=[f"-DFSR4_REP_BLOCKS={rep_blocks}"] + [f"-D{d}" for d in defines])
 
     def layer(i):
         return Buffer(initial_value=blobs[i], name=f"layer{i}")
