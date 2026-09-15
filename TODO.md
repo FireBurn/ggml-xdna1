@@ -429,6 +429,8 @@ Traps, each silent:
 | 11 | FasterNet + transposed 32 -> 16 | 8.9 ms | 123 |
 | **1-12** | 11.6 GMAC | **114 ms NPU, 122 ms with strip packing (8.2 fps)** | 102 |
 
+(Since step 4's kernel rewrite: 108 ms a frame, 9.2 fps.)
+
 Where the time went, frame by frame: 195 ms as first built; stubbing every
 kernel showed data movement under 1 ms a pass, so it was all core time. k2s2's
 byte-at-a-time gather vectorised and weights aligned: 167 ms. Row copies
@@ -457,6 +459,52 @@ strip at ~25 GMAC/s against the GEMM kernel's 242.
       variant would feed frame N's features to frame N+1's post-pass.
 - [ ] A faster 3x3: the ConvNeXt tile, not the dataflow, sets the frame time.
 - [ ] Settle whether pass 11's 512-px dispatch is intended.
+
+### 4. 4K in real time -- measured out of reach
+
+4K output is 4x the work: **46.4 GMAC and 792 M requantised values** a frame
+(ConvNeXt 3x3s 20.9 GMAC, 1x1 expands 10.6 GMAC but 382 M values). The 780M
+runs passes 1-12 in 36 ms.
+
+```bash
+FSR4_RES=2160 ./build/bin/fsr4-gpu-reference $SH GPU4K quality 1 0xc8
+python3 tools/fsr4/fsr4_fixed.py passes_2160.hlsl $INIT GPU4K --export EXP4K
+for p in $(seq 1 12); do ./kernel/build_fsr4.sh EXP4K/pass$p D4K/pass$p --windows 2; done
+./build/bin/fsr4-npu D4K EXP4K 2
+./build/bin/test-aie-opcost OPCOST        # kernel/build_opcost.sh OPCOST
+```
+
+- [x] **4K runs bit-exact**: 8 strips on 4 columns (`--windows 2`: a
+      quarter-width strip's rows no longer fit a compute tile), **410 ms a
+      frame, 2.4 fps**, 125 GMAC/s. 1080p is 108 ms (9.2 fps).
+- [x] **Cost of each operation on one core** (`test-aie-opcost`, loop-carried
+      state so nothing is folded away; Peano):
+
+| operation | cost |
+| :-- | --: |
+| 18 `mmul<4,8,8>` macs, aligned loads | 37 ns (123 GMAC/s) |
+| requantise 32 values, 64-bit | ~12 ns |
+| requantise 32 values, int16 multiplier | ~8.5 ns |
+| unaligned load + store of 32 bytes | ~10 ns |
+| one `fsr4_3x3` pixel block (4 px, 16 -> 16, 9216 MACs) | 264 ns (35 GMAC/s) |
+
+- [x] **The ceiling.** A 3x3 block with every row load aligned would take about
+      140 ns (~66 GMAC/s); a 1x1 expand is bound by requantisation at ~30
+      GMAC/s. Weighted by where the MACs are, ~50 GMAC/s per core is the best
+      these loops reach. A hardware context set holds at most 16 compute
+      tiles (4 columns x 4; asking for more wedges the firmware), so the NPU
+      tops out near **800 GMAC/s with perfect balance and no data movement:
+      about 17 fps at 4K**. 30 fps needs ~1.4 TMAC/s of products plus the
+      requantisation -- roughly twice that ceiling -- and 60 fps four times.
+      Measured kernels in the pipeline run at half their isolated speed on top.
+
+So FSR4 at 4K does not run in real time on Hawk Point's NPU, and no amount
+of dataflow work changes that: the stage bound is core arithmetic. What
+could: a compiler that makes much better AIE2 code than Peano (AMD's
+`xchesscc`, not installed here), XDNA2 / AIE2P silicon, or a smaller network
+-- which would no longer be FSR4. Within this NPU the remaining steps (row
+rings copied to aligned memory, int16 requantisation, fused passes) are worth
+perhaps another 1.5-2x, to 4-5 fps at 4K and ~15-20 at 1080p.
 
 # Beyond upscaling: what XDNA1 is for
 
