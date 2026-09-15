@@ -567,18 +567,16 @@ void Xdna1Driver::patch_insts(uint8_t* inst_buf, size_t inst_size, const std::ve
     }
 }
 
-bool Xdna1Driver::setup_gemm_pipeline(
+bool Xdna1Driver::setup_pipeline(
     int buf_idx,
     const uint8_t* inst_template,
     size_t inst_size,
-    const BufferObject& bo_a,
-    const BufferObject& bo_b,
-    const BufferObject& bo_c,
+    const std::vector<const BufferObject*>& args,
     int cu_index
 ) {
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_initialized || buf_idx < 0 || buf_idx >= 4) return false;
+    if (!m_initialized || buf_idx < 0 || buf_idx >= 4 || args.empty()) return false;
 
 
     // 1. Allocate / Prepare Instruction BO
@@ -588,11 +586,8 @@ bool Xdna1Driver::setup_gemm_pipeline(
     }
 
     std::memcpy(m_inst_bo[buf_idx]->host_ptr, inst_template, inst_size);
-    std::vector<uint64_t> buf_addrs = {
-        reinterpret_cast<uint64_t>(bo_a.host_ptr),
-        reinterpret_cast<uint64_t>(bo_b.host_ptr),
-        reinterpret_cast<uint64_t>(bo_c.host_ptr)
-    };
+    std::vector<uint64_t> buf_addrs;
+    for (const BufferObject* bo : args) buf_addrs.push_back(reinterpret_cast<uint64_t>(bo->host_ptr));
     patch_insts(reinterpret_cast<uint8_t*>(m_inst_bo[buf_idx]->host_ptr), inst_size, buf_addrs);
     m_inst_bo[buf_idx]->sync_to_device(inst_size);
 
@@ -605,8 +600,10 @@ bool Xdna1Driver::setup_gemm_pipeline(
     uint32_t* pkt = reinterpret_cast<uint32_t*>(m_exec_bo[buf_idx]->host_ptr);
     std::memset(pkt, 0, m_exec_bo[buf_idx]->size);
 
-    uint32_t num_arg_words = 2 + 4 + 4 + 4;
+    // opcode (2 words), then an (address, size) pair of 64-bit values per argument
+    uint32_t num_arg_words = 2 + 4 * (uint32_t)args.size();
     uint32_t payload_words = 1 + 4 + num_arg_words;
+    if ((payload_words + 1) * 4 > m_exec_bo[buf_idx]->size) return false;
     uint32_t header = (ERT_CMD_STATE_NEW & 0xF) |
                       (0 << 10) |
                       (payload_words << 12) |
@@ -622,22 +619,55 @@ bool Xdna1Driver::setup_gemm_pipeline(
     uint64_t op = 3;
     std::memcpy(&pkt[6], &op, sizeof(uint64_t));
 
-    uint64_t a_addr = reinterpret_cast<uint64_t>(bo_a.host_ptr);
-    uint64_t a_sz = bo_a.size;
-    std::memcpy(&pkt[8], &a_addr, sizeof(uint64_t));
-    std::memcpy(&pkt[10], &a_sz, sizeof(uint64_t));
-
-    uint64_t b_addr = reinterpret_cast<uint64_t>(bo_b.host_ptr);
-    uint64_t b_sz = bo_b.size;
-    std::memcpy(&pkt[12], &b_addr, sizeof(uint64_t));
-    std::memcpy(&pkt[14], &b_sz, sizeof(uint64_t));
-
-    uint64_t c_addr = reinterpret_cast<uint64_t>(bo_c.host_ptr);
-    uint64_t c_sz = bo_c.size;
-    std::memcpy(&pkt[16], &c_addr, sizeof(uint64_t));
-    std::memcpy(&pkt[18], &c_sz, sizeof(uint64_t));
+    for (size_t i = 0; i < args.size(); ++i) {
+        uint64_t addr = reinterpret_cast<uint64_t>(args[i]->host_ptr);
+        uint64_t sz = args[i]->size;
+        std::memcpy(&pkt[8 + 4 * i], &addr, sizeof(uint64_t));
+        std::memcpy(&pkt[10 + 4 * i], &sz, sizeof(uint64_t));
+    }
 
     m_exec_bo[buf_idx]->sync_to_device();
+    return true;
+}
+
+bool Xdna1Driver::setup_gemm_pipeline(
+    int buf_idx,
+    const uint8_t* inst_template,
+    size_t inst_size,
+    const BufferObject& bo_a,
+    const BufferObject& bo_b,
+    const BufferObject& bo_c,
+    int cu_index
+) {
+    return setup_pipeline(buf_idx, inst_template, inst_size, { &bo_a, &bo_b, &bo_c }, cu_index);
+}
+
+bool Xdna1Driver::submit_async(
+    int buf_idx,
+    const std::vector<const BufferObject*>& args,
+    uint64_t* out_seq
+) {
+    if (!m_initialized || buf_idx < 0 || buf_idx >= 4 || !m_exec_bo[buf_idx] || !m_inst_bo[buf_idx] || !out_seq) {
+        return false;
+    }
+
+    std::vector<uint32_t> arg_handles;
+    for (const BufferObject* bo : args) arg_handles.push_back(bo->handle);
+    arg_handles.push_back(m_inst_bo[buf_idx]->handle);
+    amdxdna_drm_exec_cmd exec_cmd = {};
+    exec_cmd.hwctx = m_hwctx_handle;
+    exec_cmd.type = 0;
+    exec_cmd.cmd_handles = m_exec_bo[buf_idx]->handle;
+    exec_cmd.args = reinterpret_cast<uintptr_t>(arg_handles.data());
+    exec_cmd.cmd_count = 1;
+    exec_cmd.arg_count = (uint32_t)arg_handles.size();
+
+    if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_EXEC_CMD, &exec_cmd) != 0) {
+        std::cerr << "[ggml-xdna1] DRM_IOCTL_AMDXDNA_EXEC_CMD failed: " << strerror(errno) << std::endl;
+        return false;
+    }
+
+    *out_seq = exec_cmd.seq;
     return true;
 }
 
@@ -648,27 +678,7 @@ bool Xdna1Driver::submit_gemm_async(
     const BufferObject& bo_c,
     uint64_t* out_seq
 ) {
-    if (!m_initialized || buf_idx < 0 || buf_idx >= 4 || !m_exec_bo[buf_idx] || !m_inst_bo[buf_idx] || !out_seq) {
-        return false;
-    }
-
-
-    uint32_t arg_handles[4] = { bo_a.handle, bo_b.handle, bo_c.handle, m_inst_bo[buf_idx]->handle };
-    amdxdna_drm_exec_cmd exec_cmd = {};
-    exec_cmd.hwctx = m_hwctx_handle;
-    exec_cmd.type = 0;
-    exec_cmd.cmd_handles = m_exec_bo[buf_idx]->handle;
-    exec_cmd.args = reinterpret_cast<uintptr_t>(arg_handles);
-    exec_cmd.cmd_count = 1;
-    exec_cmd.arg_count = 4;
-
-    if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_EXEC_CMD, &exec_cmd) != 0) {
-        std::cerr << "[ggml-xdna1] DRM_IOCTL_AMDXDNA_EXEC_CMD failed: " << strerror(errno) << std::endl;
-        return false;
-    }
-
-    *out_seq = exec_cmd.seq;
-    return true;
+    return submit_async(buf_idx, { &bo_a, &bo_b, &bo_c }, out_seq);
 }
 
 bool Xdna1Driver::wait_gemm_seq(uint64_t seq, uint32_t timeout_ms) {

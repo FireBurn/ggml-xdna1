@@ -78,6 +78,24 @@ public:
         uint32_t timeout_ms = 5000
     );
 
+    // Prepares slot buf_idx for any runtime sequence: patches each argument's
+    // address into the instructions (args in the order the sequence declares
+    // them) and builds the ERT_START_NPU command. The GEMM forms below are
+    // this with (A, B, C).
+    bool setup_pipeline(
+        int buf_idx,
+        const uint8_t* inst_template,
+        size_t inst_size,
+        const std::vector<const BufferObject*>& args,
+        int cu_index = 0
+    );
+
+    bool submit_async(
+        int buf_idx,
+        const std::vector<const BufferObject*>& args,
+        uint64_t* out_seq
+    );
+
     bool setup_gemm_pipeline(
         int buf_idx,
         const uint8_t* inst_template,
