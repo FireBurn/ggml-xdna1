@@ -15,6 +15,16 @@
 //
 // Writes scratch_input.bin (the scratch buffer before pass 1),
 // scratch_after_pass<N>.bin, and timing.txt. The scratch layout is 1080p output.
+//
+// With XDNA1 support built in, a sixth and seventh argument hand the model to
+// the NPU part way through:
+//
+//   fsr4-gpu-reference <shader-dir> <out-dir> <preset> <seed> <pci-bus> <designs> [first-npu-pass]
+//
+// The GPU runs passes 1..K-1 and the NPU (kernel/gen_fsr4.py designs, run by
+// src/xdna1-fsr4.h) runs K..12 in place on the GPU's own scratch buffer,
+// which is cached host-visible GPU memory. Snapshots are then
+// scratch_after_pass<N>.bin from whichever device ran the pass.
 
 #include <chrono>
 #include <cstdio>
@@ -26,6 +36,10 @@
 #include <vector>
 
 #include <vulkan/vulkan.h>
+
+#ifdef FSR4_WITH_XDNA1
+#include "xdna1-fsr4.h"
+#endif
 
 using clk = std::chrono::steady_clock;
 
@@ -61,6 +75,14 @@ int main(int argc, char** argv) {
     const unsigned seed = argc > 4 ? (unsigned)strtoul(argv[4], nullptr, 0) : 1;
     const uint32_t bus = argc > 5 ? (uint32_t)strtoul(argv[5], nullptr, 0) : 0xc8;
     const std::string model = "fsr4_model_v07_i8_" + preset;
+    const std::string npu_designs = argc > 6 ? argv[6] : "";
+    const int first_npu = npu_designs.empty() ? 13 : (argc > 7 ? atoi(argv[7]) : 1);
+#ifdef FSR4_WITH_XDNA1
+    ggml_xdna1::Fsr4Npu npu;
+    if (first_npu <= 12 && !npu.init(npu_designs, first_npu, 12)) return 1;
+#else
+    if (first_npu <= 12) { fprintf(stderr, "built without XDNA1 support\n"); return 2; }
+#endif
 
     // --- device with the features the generated shaders declare -------------------------
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -114,6 +136,9 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceMemoryProperties memp;
     vkGetPhysicalDeviceMemoryProperties(pd, &memp);
 
+    // GPU memory the host can also read quickly: on the 780M a cached host-visible
+    // (GTT) type. Its device-local host-visible types map write-combined and read
+    // back ~30x slower, which the NPU hand-off would pay on every pass.
     auto make_buf = [&](VkDeviceSize size) {
         Buf b;
         b.size = size;
@@ -124,9 +149,10 @@ int main(int argc, char** argv) {
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(dev, b.buf, &req);
         uint32_t type = UINT32_MAX;
-        for (uint32_t i = 0; i < memp.memoryTypeCount; ++i)
-            if ((req.memoryTypeBits & (1u << i)) &&
-                (memp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) { type = i; break; }
+        const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (VkMemoryPropertyFlags want : { cached, (VkMemoryPropertyFlags)VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT })
+            for (uint32_t i = 0; i < memp.memoryTypeCount && type == UINT32_MAX; ++i)
+                if ((req.memoryTypeBits & (1u << i)) && (memp.memoryTypes[i].propertyFlags & want) == want) type = i;
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.allocationSize = req.size;
         ai.memoryTypeIndex = type;
@@ -220,6 +246,21 @@ int main(int argc, char** argv) {
 
     std::ofstream timing(odir + "/timing.txt");
     for (int p = 1; p <= 12; ++p) {
+        if (p >= first_npu) {
+#ifdef FSR4_WITH_XDNA1
+            // the GPU queue is idle here: every earlier submit waited on its fence
+            ggml_xdna1::Fsr4Npu::Timing t;
+            const auto t0 = clk::now();
+            if (!npu.run_pass(p, (uint8_t*)scratch.map, &t)) return 1;
+            const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            timing << "pass" << p << " " << ms << " ms (npu)\n";
+            printf("pass%-2d NPU  %.2f ms (pack %.2f, run %.2f, unpack %.2f)\n", p, ms, t.pack_us / 1e3,
+                   t.npu_us / 1e3, t.unpack_us / 1e3);
+            std::ofstream(odir + "/scratch_after_pass" + std::to_string(p) + ".bin", std::ios::binary)
+                .write((const char*)scratch.map, scratch.size);
+#endif
+            continue;
+        }
         const std::string name = model + "_1080_pass" + std::to_string(p);
         const auto spv = slurp(sdir + "/" + name + ".spv");
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
