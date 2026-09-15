@@ -64,6 +64,11 @@ public:
     // Does not take ownership of dmabuf_fd.
     std::unique_ptr<BufferObject> import_dmabuf(int dmabuf_fd, size_t size);
 
+    // Drops a mapped BO's CPU mapping and maps it again at a new address. With
+    // PASID the device address moves with it, so instructions must be patched
+    // again (setup_gemm_pipeline) before the next dispatch.
+    bool remap(BufferObject& bo);
+
     bool execute_gemm(
         const uint8_t* inst_template,
         size_t inst_size,

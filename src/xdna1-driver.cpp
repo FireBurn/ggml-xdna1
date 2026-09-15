@@ -401,6 +401,26 @@ std::unique_ptr<BufferObject> Xdna1Driver::import_dmabuf(int dmabuf_fd, size_t s
     return bo;
 }
 
+bool Xdna1Driver::remap(BufferObject& bo) {
+    if (!m_initialized || !bo.host_ptr || bo.type == BoType::Dev) return false;
+
+    amdxdna_drm_get_bo_info gbo = {};
+    gbo.handle = bo.handle;
+    if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &gbo) != 0) {
+        std::cerr << "[ggml-xdna1] GET_BO_INFO failed: " << strerror(errno) << std::endl;
+        return false;
+    }
+    munmap(bo.host_ptr, bo.size);
+    bo.host_ptr = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, gbo.map_offset);
+    if (bo.host_ptr == MAP_FAILED) {
+        std::cerr << "[ggml-xdna1] remap failed: " << strerror(errno) << std::endl;
+        bo.host_ptr = nullptr;
+        return false;
+    }
+    if (ioctl(m_fd, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &gbo) == 0) bo.xdna_addr = gbo.xdna_addr;
+    return true;
+}
+
 bool Xdna1Driver::load_pdi(const uint8_t* pdi_data, size_t pdi_size) {
     if (!m_initialized) return false;
 
