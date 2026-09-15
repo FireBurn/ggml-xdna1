@@ -335,6 +335,129 @@ on average, and worse on the one rendered test image.
 
 ---
 
+# FSR4's INT8 model on the NPU
+
+The step-4 upscaler was a network trained here. FSR4 is the real thing: AMD's
+ML upscaler, whose v07 INT8 model Q2RTX's Vulkan port runs as generated compute
+shaders. Its float pre-pass (pass 0) and post-pass (pass 13) read textures;
+**passes 1-12 are pure INT8** and touch only an activation scratch buffer
+(binding 3) and a weight buffer (binding 1). That is the seam: the GPU keeps
+pre and post, the NPU can take any suffix of passes 1-12 in place on the
+scratch buffer.
+
+Nothing from the model is in this repository -- the rule from the Q2RTX
+fork's `tools/ffx_dxil/CAPTURE.md`: commit manifests, notes and independently
+written integration code only. The tools read the generated HLSL
+(`passes_1080.hlsl`, from an FSR4 SDK source tree) and `initializers.bin`
+(from a Q2RTX install) at run time; exported layer blobs and built designs,
+which contain the weights, stay outside the tree.
+
+```bash
+SH=/usr/share/quake2rtx/baseq2/fsr4_shaders
+HLSL=.../fsr4_model_v07_i8_quality/passes_1080.hlsl
+INIT=$SH/fsr4_model_v07_i8_quality_initializers.bin
+./build/bin/fsr4-gpu-reference $SH GPU quality 1 0xc8          # ground truth on the 780M
+python3 tools/fsr4/fsr4_ref.py $HLSL $INIT GPU                  # float reference vs GPU
+python3 tools/fsr4/fsr4_fixed.py $HLSL $INIT GPU --export EXP   # integer model + layer blobs
+python3 tools/fsr4/fsr4_npu_sim.py EXP                          # blobs vs integer model
+for p in $(seq 1 12); do ./kernel/build_fsr4.sh EXP/pass$p DESIGNS/pass$p; done
+./build/bin/fsr4-npu DESIGNS EXP 5                              # NPU: bit-exact + timing
+./build/bin/fsr4-gpu-reference $SH OUT quality 1 0xc8 DESIGNS 7 # GPU 1-6, NPU 7-12
+```
+
+### 1. References (done)
+
+- [x] **GPU ground truth** (`tools/fsr4/fsr4-gpu-reference.cpp`): passes 1-12
+      as Q2RTX dispatches them, scratch snapshots after each. 10.6 ms on the 780M.
+- [x] **Float reference** (`fsr4_ref.py`): parses tensor slices, scales and
+      operators (ConvNeXt block, FusedConv2D k2s2, FasterNet block, FasterNet +
+      transposed conv + skip) out of the HLSL and reproduces the float32
+      requantisation. Per pass within **0.0024%** of the GPU, +-1. The one
+      exception is real: the schedule dispatches pass 11 as 8 groups of 64 px
+      over its 480-px input, and the writes past 480 alias into the first 64 px
+      of the next row (99.98% of that pass's differences are at x < 64).
+- [x] **Integer model** (`fsr4_fixed.py`): what an AIE2 core can run -- int32
+      per-channel multipliers, one shift per layer, bias as int32 << k, 64-bit
+      accumulation, round half up. Per pass within **0.003%** of the float
+      reference. Chained, both drift from the GPU the way any second
+      implementation would (after pass 10: 5% of values differ for float, 13%
+      for integer, nearly all by 1). A first version gave the residual term
+      only 8 bits of multiplier and drifted to 60% with a bias; per-term
+      precision fixed it.
+
+### 2. Kernels and designs (done)
+
+- [x] `kernel/aie/fsr4_ops.cc`: 3x3 (grouped), 1x1 expand + ReLU, 1x1
+      contract + residual, 2x2 stride 2, 2x2 transposed + skip. Rows are laid
+      out [C/8 blocks][W px][8 ch], so four pixels of a block are one
+      `aie::mmul<4, 8, 8>` row block and 1x1 and 3x3 read their inputs in
+      place. Weights arrive as layer blobs; the kernels hold no model data.
+- [x] `kernel/gen_fsr4.py`: one design per pass for one vertical strip on one
+      column, a stage per compute tile (3x3 / expand / contract / transposed),
+      rows through ObjectFifos, layer blobs baked in as tile Buffers.
+- [x] `src/xdna1-fsr4.h` (`Fsr4Npu`): every pass design as a compute unit on
+      one hardware context per column; cuts a pass's input into four strips
+      (one halo pixel per side before a 3x3), dispatches them together and
+      writes the results back into the scratch buffer.
+
+Traps, each silent:
+
+- **`aie::load_v` / `store_v` truncate the address** to vector alignment (32
+      bytes here) instead of failing. Found by an in-core probe after the
+      output matched a weight pointer 16 bytes early exactly. This is very
+      likely why mlir-aie's conv2dk3 vector path is only correct 32 px wide
+      (step 4). Use `load_unaligned_v` / `store_unaligned_v`.
+- IRON's default worker stack is 1 KB; 64-bit accumulators overflow it.
+- IRON reuses a kernel object it finds in the work directory, so a rebuilt
+      design can silently run the old kernel.
+- `memcpy` on the core is a byte loop, ~7 ns a byte.
+
+### 3. Results (done)
+
+- [x] **All twelve passes bit-exact** on the NPU against the integer model,
+      from host memory (`fsr4-npu`) and in place on the GPU's scratch buffer
+      (`fsr4-gpu-reference ... DESIGNS 1`).
+
+| pass | op | NPU (4 columns) | GMAC/s |
+| :-- | :-- | --: | --: |
+| 1, 2, 12 | ConvNeXt 960x540x16 | 21.0 ms each | 82 |
+| 3 | k2s2 16 -> 32 | 4.3 ms | 62 |
+| 4, 5, 10 | FasterNet 480x270x32 | 6.5 ms each | 128 |
+| 6 | k2s2 32 -> 64 | 3.2 ms | 82 |
+| 7, 8 | FasterNet 240x135x64, 2 groups | 4.7 ms each | 145 |
+| 9 | FasterNet + transposed 64 -> 32 | 5.9 ms | 161 |
+| 11 | FasterNet + transposed 32 -> 16 | 8.9 ms | 123 |
+| **1-12** | 11.6 GMAC | **114 ms NPU, 122 ms with strip packing (8.2 fps)** | 102 |
+
+Where the time went, frame by frame: 195 ms as first built; stubbing every
+kernel showed data movement under 1 ms a pass, so it was all core time. k2s2's
+byte-at-a-time gather vectorised and weights aligned: 167 ms. Row copies
+vectorised: 122 ms. Splitting ConvNeXt's 3x3 over two tiles was slower (31
+against 21 ms a pass): forwarding the three-row window costs more than it saves.
+
+**GPU hand-off.** The scratch buffer has to be memory the CPU reads quickly:
+on the 780M a cached host-visible (GTT) type. Its device-local host-visible
+types map write-combined and made packing ~30x slower (33 ms against 0.9 for
+pass 11). With that, taking over from the GPU at any pass costs under 1 ms
+of packing a pass.
+
+#### Conclusion
+
+FSR4's INT8 model runs exactly on Hawk Point's NPU and can take over from the
+GPU at any pass boundary, but at 114 ms against the 780M's 10.6 ms it is an
+offload only where GPU time is worth far more than latency. The ConvNeXt
+blocks at full resolution are 63 of the 114 ms, bound by one 3x3 tile per
+strip at ~25 GMAC/s against the GEMM kernel's 242.
+
+- [ ] Hook the hand-off into the Q2RTX fork's provider
+      (`extern/ffx-vulkan/src/ffx_vk_fsr4_v07.c`): model passes are
+      `PIPE_MODEL` jobs 1-12 with the scratch buffer at binding 3; the buffer
+      would need cached host-visible memory and the command buffer a split
+      (submit through pass 0, run the NPU, record pass 13 on). A pipelined
+      variant would feed frame N's features to frame N+1's post-pass.
+- [ ] A faster 3x3: the ConvNeXt tile, not the dataflow, sets the frame time.
+- [ ] Settle whether pass 11's 512-px dispatch is intended.
+
 # Beyond upscaling: what XDNA1 is for
 
 The original note went on to rank other workloads and to propose splitting
@@ -378,6 +501,7 @@ libxdna1 (xdna1-core today)
    ├── driver: BOs, dma-buf import, contexts, PDIs, dispatch, fences   [done]
    ├── GEMM (synthesised kernels, tiling, four columns)                 [done]
    ├── Conv2D (IRON design + integer export + window tiling)            [prototype]
+   ├── FSR4 INT8 passes (xdna1-fsr4: strips, CUs per pass, GPU hand-off) [done]
    ├── activations / pooling / softmax                                  [not started]
    └── tensor movement (zero-copy import, sync_file hand-off)           [done, in tests]
         ├── GGML backend (llama.cpp, whisper.cpp)                       [llama.cpp done]

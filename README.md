@@ -23,11 +23,17 @@ machine it was measured on. Nothing here is estimated.
 | `MUL_MAT_ID` (MoE) conformance | 872/872 |
 | Arbitrary M and K, by zero padding | working |
 | Prefill speed vs llama.cpp's CPU backend | 1.04x (pp128) to 1.41x (pp512) |
+| FSR4 v07 INT8 model passes 1-12 on four columns | bit-exact vs integer model, 122 ms a 1080p frame |
+| GPU (780M) -> NPU hand-off mid-model, in place on the GPU's buffer | working |
 
 **Gemma-4-E2B and Gemma-2-2B run end to end on the NPU and are faster than the
 CPU backend at every prompt length measured** -- 1.25x on Gemma-4 and 1.41x on
 Gemma-2 at pp512, and 1.04x even at pp128, which was 0.72x before the weight
 prefetch. Generation is unchanged by design; see "Running a model".
+
+Beyond LLMs, `TODO.md` records a 2x upscaler and the INT8 core of AMD's FSR4
+running on the NPU, with GPU-in-the-loop hand-offs; no model data from FSR4
+is in this repository.
 
 ## Running a model
 
